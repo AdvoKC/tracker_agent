@@ -68,7 +68,8 @@ class NormalizedPromise(BaseModel):
 def clean_text(value: str | None) -> str | None:
     if value is None:
         return None
-    text = _WS.sub(" ", value.replace("\xa0", " ")).strip()
+    # NUL can't be stored in Postgres text columns: drop it (and other C0 controls via \s)
+    text = _WS.sub(" ", value.replace("\xa0", " ").replace("\x00", "")).strip()
     return text or None
 
 

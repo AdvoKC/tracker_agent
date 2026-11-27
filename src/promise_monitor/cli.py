@@ -816,10 +816,19 @@ def dashboard(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
     local = host in ("127.0.0.1", "localhost", "::1")
-    if not local and not (settings.dashboard_https and settings.dashboard_secret):
+    if host.strip() in ("", "0.0.0.0", "::", "[::]", "*"):  # noqa: S104 (refused, not bound)
+        typer.echo(
+            "refusing to listen on every interface: bind to 127.0.0.1 and put the HTTPS reverse "
+            "proxy on the same host (or bind to the one private address the proxy uses)",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    strong = len(settings.dashboard_secret or "") >= 32
+    if not local and not (settings.dashboard_https and strong):
         typer.echo(
             "refusing to listen on a non-local address without HTTPS: put the dashboard behind an "
-            "HTTPS reverse proxy and set PM_DASHBOARD_HTTPS=true and PM_DASHBOARD_SECRET",
+            "HTTPS reverse proxy and set PM_DASHBOARD_HTTPS=true and PM_DASHBOARD_SECRET "
+            "(32+ random characters)",
             err=True,
         )
         raise typer.Exit(code=1)

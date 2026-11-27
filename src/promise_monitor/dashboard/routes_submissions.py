@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from promise_monitor import access, submissions
 from promise_monitor.access import AccessError
@@ -89,7 +90,9 @@ async def token_action(
     action = field_str(data, "action")
     try:
         if action == "save":
-            tok = submissions.save_token(
+            # Network call: run off the event loop so a slow backend can't freeze the dashboard.
+            tok = await run_in_threadpool(
+                submissions.save_token,
                 s,
                 me,
                 field_str(data, "token"),
@@ -131,7 +134,10 @@ async def publish_article(
         flash(request, "err", "Tick the box to confirm this update goes live on Promise Tracker.")
         return RedirectResponse(f"/review/articles/{art.article_id}", status_code=303)
     try:
-        submissions.publish(
+        # The article is reserved in the DB before the network call, so running this in a
+        # worker thread can never publish twice.
+        await run_in_threadpool(
+            submissions.publish,
             s,
             art,
             actor=user,
@@ -158,7 +164,8 @@ async def unpublish_article(
     art = _article(s, user, ctx, article_id)
     assert ctx.submission_client is not None
     try:
-        st = submissions.unpublish(
+        st = await run_in_threadpool(
+            submissions.unpublish,
             s,
             art,
             actor=user,

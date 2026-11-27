@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from promise_monitor.domain.markdown import rendered_links
 from promise_monitor.domain.urls import host_of, normalize_url
 from promise_monitor.house_style import closer_issue
 
@@ -112,9 +113,20 @@ def mentioned_statuses(text: str) -> set[str]:
     return found
 
 
+MAX_BODY_CHARS = 5_000  # ~100 words + a few long URLs; anything bigger is refused unread
+MAX_HEADLINE_CHARS = 300
+
+
 def check_article(headline: str, body: str, ctx: QAContext) -> QAReport:
     rep = QAReport()
     issues = rep.issues
+    # 0. size first: no rule below ever runs on oversized text (bounded regex work)
+    if len(body) > MAX_BODY_CHARS or len(headline) > MAX_HEADLINE_CHARS:
+        issues.append(
+            f"length: the body must be under {MAX_BODY_CHARS} characters and the headline "
+            f"under {MAX_HEADLINE_CHARS}"
+        )
+        return rep
 
     # 1. length --------------------------------------------------------------------------
     rep.word_count = word_count(body)
@@ -165,6 +177,20 @@ def check_article(headline: str, body: str, ctx: QAContext) -> QAReport:
         issues.append("links: must link at least one external verified source")
     if BARE_URL_RE.search(strip_links(body)):
         issues.append("links: bare URL in text; every URL must be inside a markdown link")
+    # Every link the renderer will actually produce (reference links, titles, autolinks,
+    # images, scheme-relative URLs...) must be a plain inline link to a verified URL.
+    rendered, has_refs = rendered_links(body)
+    if has_refs:
+        issues.append("links: no reference-style link definitions; write [anchor](url) inline")
+    allowed = set(ctx.citable_urls) | {ctx.promise_url}
+    if len(rendered) != len(rep.links):
+        issues.append("links: write every link as a plain [anchor](url)")
+    for _anchor, href, odd in rendered:
+        target = normalize_url(href) if href.lower().startswith(("http://", "https://")) else None
+        if odd:
+            issues.append("links: no link titles or images")
+        if target is None or target not in allowed:
+            issues.append(f"links: {href[:120]} is not in the verified source list")
 
     # 4. status wording ---------------------------------------------------------------------
     text = strip_links(body) + " " + headline

@@ -1,8 +1,11 @@
 """Safe, polite fetching of third-party source URLs (Verifier, PRD §3.4).
 
 URLs come from the tracker's evidence HTML and from LLM output, so they are untrusted:
-- only http(s); every hop (including redirects) must resolve to a PUBLIC address — no
-  localhost, private, link-local or reserved ranges (SSRF guard);
+- only http(s) on ports 80/443, never an https → http downgrade; every hop (including
+  redirects) must resolve to a PUBLIC address — no localhost, private, link-local, reserved,
+  NAT64 or IPv4-embedding ranges — AND the address we actually connected to is re-checked
+  before reading the body (closes DNS rebinding between the check and the connect);
+- an overall deadline per fetch (a slow-drip server can't hold the run lock);
 - at most ``max_redirects`` hops, ``timeout`` per request, ``max_bytes`` read per response;
 - at most one request per ``per_host_interval`` seconds per host;
 - honest User-Agent (AGENTS.md rule 7) — we never pretend to be a browser, so some
@@ -37,18 +40,38 @@ def system_resolver(host: str) -> list[str]:
     return list({str(info[4][0]) for info in socket.getaddrinfo(host, None)})
 
 
+# IPv6 ranges that embed (possibly private) IPv4 addresses but count as "global".
+_EMBEDDING = tuple(
+    ipaddress.ip_network(n)
+    for n in ("64:ff9b::/96", "64:ff9b:1::/48", "::/96", "2002::/16", "2001::/32")
+)
+
+
+def is_public_ip(raw: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw.split("%")[0])
+    except ValueError:
+        return False
+    if not ip.is_global or ip.is_multicast:
+        return False
+    return not (ip.version == 6 and any(ip in n for n in _EMBEDDING))
+
+
 def is_public_host(host: str, resolver: Resolver) -> bool:
     try:
         addrs = resolver(host)
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return False
-    if not addrs:
-        return False
-    for a in addrs:
-        ip = ipaddress.ip_address(a.split("%")[0])
-        if not ip.is_global or ip.is_multicast:
-            return False
-    return True
+    return bool(addrs) and all(is_public_ip(a) for a in addrs)
+
+
+def _peer_is_public(resp: httpx.Response) -> bool:
+    """The address the connection really went to (None under test transports)."""
+    stream = resp.extensions.get("network_stream")
+    if stream is None:
+        return True
+    addr = stream.get_extra_info("server_addr")
+    return addr is None or is_public_ip(str(addr[0]))
 
 
 @dataclass(frozen=True)
@@ -106,26 +129,44 @@ class SafeFetcher:
         self._last_hit[host] = self._clock()
 
     def fetch(self, url: str) -> FetchResult:
-        current = url
+        current, previous_scheme = url, None
+        deadline = time.monotonic() + 3 * self._cfg.timeout_seconds
         for _hop in range(self._cfg.max_redirects + 1):
             parts = urlsplit(current)
-            host = (parts.hostname or "").lower()
+            try:
+                host = (parts.hostname or "").lower()
+                port = parts.port
+            except ValueError:
+                return FetchResult(url, current, "unsafe", None, None, b"", "bad url")
             if parts.scheme not in ("http", "https") or not host:
                 return FetchResult(url, current, "unsafe", None, None, b"", "not http(s)")
+            if port not in (None, 80, 443):
+                return FetchResult(url, current, "unsafe", None, None, b"", "non-standard port")
+            if previous_scheme == "https" and parts.scheme == "http":
+                return FetchResult(url, current, "unsafe", None, None, b"", "https to http")
             if not is_public_host(host, self._resolver):
                 return FetchResult(url, current, "unsafe", None, None, b"", "non-public address")
-            result = self._get_with_retries(url, current, host)
+            previous_scheme = parts.scheme
+            result = self._get_with_retries(url, current, host, deadline)
             if isinstance(result, FetchResult):
                 return result
             current = result  # redirect target
         return FetchResult(url, current, "broken", None, None, b"", "too many redirects")
 
-    def _get_with_retries(self, url: str, current: str, host: str) -> FetchResult | str:
+    def _get_with_retries(
+        self, url: str, current: str, host: str, deadline: float
+    ) -> FetchResult | str:
         attempts = self._cfg.max_retries + 1
         for attempt in range(attempts):
+            if time.monotonic() > deadline:
+                return FetchResult(url, current, "broken", None, None, b"", "too slow")
             self._throttle(host)
             try:
                 with self._http.stream("GET", current) as resp:
+                    if not _peer_is_public(resp):
+                        return FetchResult(
+                            url, current, "unsafe", None, None, b"", "non-public address"
+                        )
                     if resp.is_redirect:
                         loc = resp.headers.get("location")
                         if not loc:
@@ -147,8 +188,12 @@ class SafeFetcher:
                         body.extend(chunk)
                         if len(body) >= self._cfg.max_bytes:
                             break
+                        if time.monotonic() > deadline:
+                            return FetchResult(url, current, "broken", code, ctype, b"", "too slow")
                     body_bytes = bytes(body[: self._cfg.max_bytes])
                     return FetchResult(url, current, "ok", code, ctype, body_bytes)
+            except (httpx.InvalidURL, httpx.DecodingError, ValueError) as exc:
+                return FetchResult(url, current, "broken", None, None, b"", type(exc).__name__)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt + 1 < attempts:
                     self._sleep(2.0 * (attempt + 1))

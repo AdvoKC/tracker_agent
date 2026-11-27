@@ -125,7 +125,9 @@ def test_new_token_replaces_the_old_one(
     with factory() as s:
         first = with_token(s, "amina@x.ng", TOKEN, box, backend, on)
         second = with_token(s, "amina@x.ng", SECOND, box, backend, on)  # email case/space ok
-        assert first.revoked_at == NOW and second.revoked_at is None
+        # the old key is superseded (still checks its own updates), not revoked
+        assert first.superseded_at == NOW and first.revoked_at is None
+        assert second.revoked_at is None and second.superseded_at is None
         assert submissions.active_token(s, user(s, "amina@x.ng").user_id, NOW) is second
         assert submissions.remove_token(s, user(s, "amina@x.ng"), NOW)
         assert submissions.active_token(s, user(s, "amina@x.ng").user_id, NOW) is None
@@ -711,3 +713,169 @@ def test_a_key_without_a_matching_email_cannot_publish_or_unpublish(
         why = submissions.unpublish_blockers(s, art, user(s, "amina@x.ng"), on, NOW)
         assert any("isn't linked to your email" in r for r in why)
         assert sub.remote_state == "published"
+
+
+# ----------------------------------------------------------------------------- security review
+
+
+def _cover(s: Session, email: str) -> None:
+    """Give ``email`` a temporary cover on the President meter (now → +1 day)."""
+    access.grant_temporary(
+        s,
+        meter_id=METER_ID,
+        user=user(s, email),
+        starts_at=NOW - timedelta(hours=1),
+        ends_at=NOW + timedelta(days=1),
+        reason="leave",
+        actor=user(s, "admin@x.ng"),
+        now=NOW,
+    )
+
+
+def test_unknown_outcome_keeps_a_reservation_and_never_publishes_twice(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        backend.tokens[OTHER].meter_ids.append(str(METER_ID))
+        with_token(s, "bayo@x.ng", OTHER, box, backend, on)
+        _cover(s, "bayo@x.ng")
+        # every attempt times out on our side (5xx): outcome unknown
+        backend.fail_next = [503] * (on.tunables.api.max_retries + 1)
+        with pytest.raises(AccessError, match="Not sure it was published"):
+            publish(s, art, "amina@x.ng", on, box, backend)
+        sub = submissions.submission_for(s, art.article_id)
+        assert sub is not None and sub.remote_state == "sending"
+        # nobody else can publish it meanwhile (another coordinator, own key)
+        assert any("unknown outcome" in r for r in _refusal(s, art, "bayo@x.ng", on, box))
+        with pytest.raises(AccessError):
+            publish(s, art, "bayo@x.ng", on, box, backend)
+        # the same person retries with the same key: published exactly once
+        assert _refusal(s, art, "amina@x.ng", on, box) == []
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
+        assert sub.remote_state == "published" and len(backend.updates) == 1
+        assert not sub.remote_id.startswith("pending:")
+
+
+def test_lost_answer_after_the_backend_published_is_recovered_on_retry(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    """Promise Tracker published it but every answer was lost: the retry finds the same update."""
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        real = backend.handle
+
+        def lose_answers(request: Any) -> Any:
+            resp = real(request)
+            if request.method == "POST":
+                return _env_503()
+            return resp
+
+        backend.handle = lose_answers  # type: ignore[method-assign]
+        with pytest.raises(AccessError, match="Not sure"):
+            publish(s, art, "amina@x.ng", on, box, backend)
+        assert len(backend.updates) == 1  # it IS live
+        backend.handle = real  # type: ignore[method-assign]
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
+        assert sub.remote_state == "published" and len(backend.updates) == 1
+
+
+def _env_503() -> Any:
+    import httpx
+
+    return httpx.Response(503, json={"success": False, "data": None, "message": "down"})
+
+
+def test_a_definite_refusal_releases_the_reservation(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        backend.promise_meters.clear()  # backend: promise not on this meter → 422
+        with pytest.raises(AccessError, match="refused the update"):
+            publish(s, art, "amina@x.ng", on, box, backend)
+        assert submissions.submission_for(s, art.article_id) is None
+
+
+def test_admin_reset_disable_or_role_change_revokes_the_users_keys(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    with factory() as s:
+        art = approved(s, world, on)
+        tok = with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        n = submissions.revoke_all_tokens(
+            s, user(s, "amina@x.ng"), actor=user(s, "admin@x.ng"), now=NOW, reason="password reset"
+        )
+        assert n == 1 and tok.revoked_at == NOW
+        assert submissions.active_token(s, user(s, "amina@x.ng").user_id, NOW) is None
+        assert any("API key first" in r for r in _refusal(s, art, "amina@x.ng", on, box))
+        assert s.scalars(select(AuditLog).where(AuditLog.action == "pt_token.revoke")).one()
+
+
+def test_key_rotation_keeps_checking_and_unpublishing_older_updates(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    make = factory_for(backend, on)
+    with factory() as s:
+        art = approved(s, world, on)
+        first = with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
+        with_token(s, "amina@x.ng", SECOND, box, backend, on)  # routine rotation
+        assert submissions.poll(s, on, box=box, client_for=make, now=NOW).checked == 1
+        assert sub.error is None
+        assert submissions.key_for_update(s, sub, user(s, "amina@x.ng"), NOW) is first
+        submissions.unpublish(
+            s, art, actor=user(s, "amina@x.ng"), cfg=on, box=box, client_for=make, now=NOW
+        )
+        assert backend.updates[sub.remote_id]["state"] == "unpublished"
+
+
+def test_only_the_publisher_can_unpublish(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        backend.tokens[OTHER].meter_ids.append(str(METER_ID))
+        with_token(s, "bayo@x.ng", OTHER, box, backend, on)
+        _cover(s, "bayo@x.ng")
+        publish(s, art, "amina@x.ng", on, box, backend)
+        why = submissions.unpublish_blockers(s, art, user(s, "bayo@x.ng"), on, NOW)
+        assert any("only the person who published it" in r for r in why)
+
+
+def test_api_keys_must_be_plain_ascii(
+    factory: sessionmaker[Session],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    with factory() as s, pytest.raises(AccessError, match="doesn't look like"):
+        with_token(s, "amina@x.ng", "ptsub_" + "é" * 40, box, backend, on)

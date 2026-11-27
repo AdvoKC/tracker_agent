@@ -116,6 +116,8 @@ class ClaudeCLIClient:
             raise LLMError(f"claude timed out after {self._cfg.timeout_seconds}s") from exc
         except FileNotFoundError as exc:
             raise LLMAuthError(f"claude binary not found: {self._cfg.claude_bin}") from exc
+        except OSError as exc:  # e.g. E2BIG: a prompt too large for one argv element
+            raise LLMError(f"claude could not start: {type(exc).__name__}") from exc
         latency = int((time.monotonic() - started) * 1000)
         return parse_cli_output(proc.stdout, proc.stderr, proc.returncode, latency)
 

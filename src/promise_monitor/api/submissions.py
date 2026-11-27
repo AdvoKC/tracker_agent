@@ -15,6 +15,7 @@ retry can never publish twice. DELETE (unpublish) is idempotent by definition.
 from __future__ import annotations
 
 import random
+import re
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -32,6 +33,8 @@ log = get_logger(__name__)
 
 RemoteState = Literal["published", "unpublished"]
 UnpublishedBy = Literal["token", "editor"]
+UPDATE_ID = r"^[A-Za-z0-9_-]{1,64}$"  # an id from the backend; used as ONE URL path segment
+MAX_RESPONSE_BYTES = 256 * 1024  # every answer in the contract is tiny
 Rating = Literal["kept", "broken", "stalled", "in_the_works", "compromised", "not_yet_rated"]
 
 
@@ -80,7 +83,7 @@ class TokenInfo(_In):
 
 
 class PublishReceipt(_In):
-    update_id: str = Field(min_length=1, max_length=64)
+    update_id: str = Field(pattern=UPDATE_ID)
     state: RemoteState  # "unpublished" = this key's update was taken down; never republished
     public_url: str | None = Field(default=None, max_length=500)
     published_at: datetime | None = None
@@ -88,7 +91,7 @@ class PublishReceipt(_In):
 
 
 class UpdateStatus(_In):
-    update_id: str = Field(min_length=1, max_length=64)
+    update_id: str = Field(pattern=UPDATE_ID)
     state: RemoteState
     unpublished_by: UnpublishedBy | None = None
     note: str | None = None
@@ -230,12 +233,15 @@ class SubmissionClient:
             self._pacer.wait()
             last = attempt + 1 >= attempts
             try:
-                resp = self._http.request(method, path, json=json, headers=headers)
+                resp = self._send(method, path, json=json, headers=headers)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if last:
                     raise SubmissionUnavailableError(type(exc).__name__) from None
                 self._retry(method, path, type(exc).__name__, self._backoff(attempt))
                 continue
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+                # a request we couldn't even build (bad header value, bad URL): never retried
+                raise SubmissionError(f"request failed: {type(exc).__name__}") from None
             if resp.status_code == 429:
                 ra = _retry_after(resp)
                 delay = self._backoff(attempt) if ra is None else ra
@@ -253,14 +259,37 @@ class SubmissionClient:
             return _unwrap(resp)
         raise AssertionError("unreachable")  # pragma: no cover
 
+    def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None,
+        headers: dict[str, str] | None,
+    ) -> httpx.Response:
+        """One request, reading at most MAX_RESPONSE_BYTES within an overall deadline."""
+        deadline = time.monotonic() + 2 * float(self._http.timeout.read or 20.0)
+        with self._http.stream(method, path, json=json, headers=headers) as resp:
+            body = bytearray()
+            for chunk in resp.iter_bytes():
+                body += chunk
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise SubmissionError("Promise Tracker's answer was too large")
+                if time.monotonic() > deadline:
+                    raise httpx.ReadTimeout("response too slow", request=resp.request)
+            return httpx.Response(
+                resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request
+            )
+
     def _retry(self, method: str, path: str, why: str, delay: float) -> None:
         log.warning("submission_retry", method=method, path=path or "/", why=why, delay=delay)
         self._pacer.sleep(delay)
 
 
 def _segment(update_id: str) -> str:
-    """An id we got from the backend, used as ONE path segment (no traversal, no query)."""
-    if not update_id or any(c in update_id for c in "/?#\\%") or update_id in (".", ".."):
+    """An id we got from the backend, used as ONE path segment: letters, digits, - and _
+    only (no traversal, query, scheme-like ``x:`` prefix or control characters)."""
+    if not re.fullmatch(UPDATE_ID, update_id or ""):
         raise SubmissionError("invalid update id")
     return update_id
 
@@ -271,7 +300,7 @@ def _unwrap(resp: httpx.Response) -> Any:
         env = Envelope.model_validate(resp.json())
     except (ValueError, ValidationError):
         env = None
-    message = (env.message if env else "") or f"HTTP {status}"
+    message = ((env.message if env else "") or f"HTTP {status}")[:200]
     if status == 401:
         raise TokenRejectedError(
             "Promise Tracker rejected the token (expired, revoked or wrong)", status=401
@@ -292,9 +321,12 @@ def _unwrap(resp: httpx.Response) -> Any:
         )
     if status == 422 and env is not None and isinstance(env.data, dict):
         errs = env.data.get("errors") or []
+        errs = errs if isinstance(errs, list) else []
         detail = "; ".join(
-            f"{e.get('field')}: {e.get('message')}" for e in errs if isinstance(e, dict)
-        )
+            f"{str(e.get('field'))[:40]}: {str(e.get('message'))[:120]}"
+            for e in errs[:5]
+            if isinstance(e, dict)
+        )[:300]
         raise SubmissionError(
             f"Promise Tracker refused the update: {detail or message}", status=422
         )

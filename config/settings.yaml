@@ -62,6 +62,7 @@ article:
 review:
   dashboard_url: http://localhost:8800   # linked from digests; change when moved to the VPS
   stale_after_days: 7
+  briefs_per_user_per_day: 20   # cap on "Write an update" per person per 24 h (LLM + fetch cost)
 
 submissions:
   # P12 (PRD §8d): coordinators PUBLISH approved updates live on promisetracker.ng with

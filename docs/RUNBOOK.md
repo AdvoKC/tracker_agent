@@ -105,6 +105,9 @@ uv run promise-monitor dashboard           # then open http://localhost:8800
 - **Add a coordinator:** Users → Add user. Share the one-time password privately; they must change it at first sign-in. Then open the meter and use "Make primary".
 - **Leave cover:** open the meter → "Grant temporary access" → choose the coordinator, the From/Until times (WAT) and a reason. Access starts and ends by itself, and the cover also receives that meter's digest. "Revoke" ends it early.
 - **Search context:** set it per meter: names and aliases, search terms, exclude terms, and (superadmin only) extra local outlets. It takes effect from the next run. Every change appears in the Audit log.
+- **Sessions:** signing in lasts at most 12 hours. Changing your password signs out every other browser; a superadmin's password reset or role change signs that person out everywhere. One-time passwords are shown on the page once and are never stored in the browser.
+- **Binding:** the dashboard refuses to listen on every interface (`0.0.0.0`/`::`). On the VPS keep it on 127.0.0.1 with the HTTPS proxy on the same host (the login throttle relies on that), and use a `PM_DASHBOARD_SECRET` of 32+ random characters.
+- **File permissions:** keep `.env` at mode 600 (`chmod 600 .env`). Logs are created owner-only, and the systemd units run with `UMask=0077`; re-run `scripts/install_timer.sh` after updating so the units pick that up.
 - **Someone locked out:** 5 wrong passwords lock that email for 15 minutes. A superadmin can "Reset password" to issue a new one-time password.
 - **On the VPS (later):** run it behind an HTTPS reverse proxy (Caddy or nginx), set `PM_DASHBOARD_HTTPS=true`, and start it with `--host` set to the proxy-facing address. The CLI refuses a non-local address otherwise.
 
@@ -129,6 +132,9 @@ Coordinators publish an **approved** update **live on promisetracker.ng** from i
 - **Changing a rating:** only through "Write an update" with a different rating picked. The draft page shows "This update changes the promise's rating: X → Y" and asks for a second tick. Publishing sets the new rating on Promise Tracker at once. News evidence never changes a rating.
 - **Unpublishing** is final for that draft: it can't be published again. To correct an update, unpublish it and write a new one ("Write an update" on the promise page). Unpublishing an update that changed the rating puts the old rating back, unless a later update on Promise Tracker has rated the promise since.
 - **Take-downs and edits:** the daily run checks live updates and tells the coordinator in their digest if a Promise Tracker editor took one down (with the editor's note) or edited it (text or rating), and what the promise is rated now. "Published by you" is on the token page.
+- **"Not sure it was published":** Promise Tracker didn't answer in time. The draft is reserved for you; press **Publish** again (same key). It can never go live twice. Nobody else can publish that draft meanwhile.
+- **Replacing your key** (for example when it expires) keeps the old one for checking and unpublishing the updates it published. Only the person who published an update can unpublish it here; anyone else asks a Promise Tracker editor.
+- **Password reset, disabling a user or changing their role** also revokes their saved Promise Tracker key: they paste their own key again. Nobody who signs in with a reset password can publish as that person.
 - **Lost or leaked token:** revoke it in the Promise Tracker admin, then **Remove token** here. Revoking doesn't unpublish anything. Every publish, unpublish, refusal and failure is in the Audit log (`pt_update.*`).
 
 ## Backups

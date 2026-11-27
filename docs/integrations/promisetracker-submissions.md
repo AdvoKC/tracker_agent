@@ -29,9 +29,9 @@ Measured from `/view/promise/{id}` responses:
 - **Ratings move only through `status`, and only from the rating we expect.** Every publish sends `status` (the rating this update records) and `previous_status` (the rating the update was written against). If the promise's current public rating isn't `previous_status`, refuse with **409 `rating_moved`** and change nothing. That stops a stale draft from overwriting a newer rating.
 - **Re-rating needs its own scope.** `status != previous_status` requires the token scope `updates:rate` (403 otherwise). Then set the update's `status`, and the promise's `status` and `last_published_status`, to the new rating, as an admin rating change does. Never accept `not_yet_rated` as a new rating, or a placeholder such as `"Select Option"` (422).
 - **Undo restores the rating.** Unpublishing an update that changed the rating puts `previous_status` back, unless a later published update has rated the promise since (then the later one governs, as on the timeline).
-- **Scope is enforced server-side.** A token can only publish to promises on its meters, and can only read or unpublish updates **it** published.
+- **Scope is enforced server-side.** A key can only publish to promises on its meters. It can only read or unpublish updates published **by its own Promise Tracker user** (with this key or an earlier key of the same user), so routine key rotation doesn't strand older updates.
 - **Untrusted HTML.** Sanitise `body_html`, or re-render it from `body_markdown`. Allow only `<p>`, `<a href>` (http/https), `<em>`, `<strong>`.
-- **Idempotent publish.** The same `Idempotency-Key` never creates a second update.
+- **Idempotent publish, across all keys.** The same `Idempotency-Key` (our article id) never creates a second update, whichever key sends it. Make it unique on its own, **not** per key. If it was first used by a different user's key, answer 409 `idempotency_conflict`. Our side also reserves the article before calling you, so one article is only ever sent by one person.
 
 ## API keys (tokens)
 

@@ -143,6 +143,7 @@ def _check_article(cfg: ArticleConfig) -> ArticleConfig:
 class ReviewConfig(_Strict):
     dashboard_url: str  # linked from digests
     stale_after_days: PositiveInt
+    briefs_per_user_per_day: PositiveInt = 20  # "Write an update" requests (LLM + fetch cost)
 
 
 class SubmissionsConfig(_Strict):

@@ -221,3 +221,47 @@ def test_stream_json_yields_raw_search_hits() -> None:
     assert [(h.url, h.title, h.query) for h in resp.search_hits] == [
         ("https://thisdaylive.com/a", "Deal", "ports deal")
     ]
+
+
+# ----------------------------------------------------------------------------- security review
+
+
+@pytest.mark.parametrize(
+    ("location", "why"),
+    [
+        ("http://news.example/a", "https to http"),
+        ("https://news.example:8800/a", "non-standard port"),
+        ("https://news.example:99999/a", "bad url"),
+    ],
+)
+def test_redirect_downgrade_odd_port_and_bad_url_are_unsafe(
+    vcfg: FetchConfig, location: str, why: str
+) -> None:
+    def handler(r: httpx.Request) -> httpx.Response:
+        if r.url.path == "/start":
+            return httpx.Response(302, headers={"location": location})
+        return html()
+
+    res = make(vcfg, handler, []).fetch("https://news.example/start")
+    assert (res.status, res.error) == ("unsafe", why)
+
+
+@pytest.mark.parametrize(
+    "addr", ["64:ff9b::7f00:1", "::7f00:1", "2002:7f00:1::", "::ffff:10.0.0.1", "100.64.0.1"]
+)
+def test_ipv6_forms_embedding_private_ipv4_are_not_public(addr: str) -> None:
+    assert not is_public_host("x.example", lambda _h: [addr])
+
+
+def test_overlong_host_label_is_unsafe_not_a_crash() -> None:
+    def boom(_h: str) -> list[str]:
+        raise UnicodeError("label too long")
+
+    assert not is_public_host("a" * 300 + ".ng", boom)
+
+
+def test_hostile_markup_never_crashes_extraction() -> None:
+    nested = b'<script type="application/ld+json">' + b"[" * 200_000 + b"</script>"
+    assert extract(nested, "text/html").title is None or True  # no RecursionError
+    nul = extract(b"<html><head><title>A\x00B</title></head><body>x</body></html>", "text/html")
+    assert "\x00" not in (nul.title or "")

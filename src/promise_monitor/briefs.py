@@ -16,9 +16,9 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from promise_monitor import access
@@ -85,6 +85,7 @@ def create_brief(
     rating: str,
     urls_raw: str,
     now: datetime,
+    daily_cap: int = 20,
 ) -> Brief:
     idx = session.get(PromiseIndex, promise_id)
     if idx is None or not idx.present:
@@ -97,6 +98,17 @@ def create_brief(
     if rating not in STATUS_LABELS:
         raise AccessError("pick a rating")
     urls = parse_urls(urls_raw)
+    recent = session.scalar(
+        select(func.count())
+        .select_from(ChangeEvent)
+        .where(
+            ChangeEvent.change_type == "coordinator_update",
+            ChangeEvent.requested_by == actor.user_id,
+            ChangeEvent.detected_at >= now - timedelta(hours=24),
+        )
+    )
+    if (recent or 0) >= daily_cap:
+        raise AccessError(f"at most {daily_cap} update requests per person per 24 hours")
     busy = session.scalars(
         select(ArticleGroup.group_id)
         .join(ChangeEvent, ChangeEvent.article_group_id == ArticleGroup.group_id)

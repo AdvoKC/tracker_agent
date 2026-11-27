@@ -87,7 +87,7 @@ def _jsonld_dates(tree: LexborHTMLParser) -> list[str]:
     for node in tree.css('script[type="application/ld+json"]'):
         try:
             walk(json.loads(node.text() or ""))
-        except ValueError:
+        except (ValueError, RecursionError):  # malformed or absurdly nested JSON-LD
             continue
     return found
 
@@ -155,7 +155,7 @@ def extract_pdf(body: bytes) -> Extracted:
         for page in reader.pages[:2]:
             text_parts.append(page.extract_text() or "")
         text = clean_text(" ".join(text_parts)) or ""
-    except (PdfReadError, ValueError, KeyError, OSError):
+    except (PdfReadError, ValueError, KeyError, OSError, RecursionError, TypeError):
         return Extracted(None, None, None, "", False)
     if not title and text:
         title = text[:120]
@@ -163,6 +163,10 @@ def extract_pdf(body: bytes) -> Extracted:
 
 
 def extract(body: bytes, content_type: str | None) -> Extracted:
-    if (content_type or "").startswith("application/pdf") or body[:5] == b"%PDF-":
-        return extract_pdf(body)
-    return extract_html(body)
+    """Never raises on hostile input: anything unparseable is an empty extraction."""
+    try:
+        if (content_type or "").startswith("application/pdf") or body[:5] == b"%PDF-":
+            return extract_pdf(body)
+        return extract_html(body)
+    except (ValueError, RecursionError, UnicodeError, TypeError):
+        return Extracted(None, None, None, "", False)

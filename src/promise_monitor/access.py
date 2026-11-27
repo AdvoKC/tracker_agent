@@ -143,9 +143,8 @@ def authenticate(session: Session, email: str, password: str) -> User | None:
     if user is None:
         hash_password("x" * MIN_PASSWORD_LEN)  # equalise timing for unknown emails
         return None
-    if not user.active or not verify_password(password, user.password_hash):
-        return None
-    return user
+    ok = verify_password(password, user.password_hash)  # always hashed: no timing tell
+    return user if ok and user.active else None
 
 
 # --------------------------------------------------------------------------- assignments

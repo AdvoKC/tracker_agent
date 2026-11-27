@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from promise_monitor import access, jobs, settings_store
+from promise_monitor import access, jobs, settings_store, submissions
 from promise_monitor.access import AccessError
 from promise_monitor.dashboard.core import (
     NotFoundError,
@@ -197,12 +197,8 @@ async def add_user(
             must_change=True,
         )
         s.commit()
-        flash(
-            request,
-            "ok",
-            f"Added {new.email}. One-time password (shown once, share it privately): {temp}",
-        )
-        return RedirectResponse(f"/admin/users/{new.user_id}", status_code=303)
+        # Shown in this response only: never in the (signed, not encrypted) session cookie.
+        return _otp_page(request, user, f"Added {new.email}", new, temp)
     except AccessError as exc:
         s.rollback()
         flash(request, "err", str(exc))
@@ -227,6 +223,10 @@ async def toggle_user(
         flash(request, "err", "You can't disable your own account.")
     else:
         target.active = not target.active
+        if not target.active:
+            submissions.revoke_all_tokens(
+                s, target, actor=user, now=ctx.clock(), reason="account disabled"
+            )
         access.audit(
             s,
             user,
@@ -256,6 +256,7 @@ async def change_role(
     else:
         before = target.role
         target.role = role
+        submissions.revoke_all_tokens(s, target, actor=user, now=ctx.clock(), reason="role change")
         access.audit(
             s,
             user,
@@ -281,10 +282,28 @@ async def reset_user(
     temp = access.temporary_password()
     target.password_hash = access.hash_password(temp)
     target.must_change_password = True
+    # Whoever signs in with the new password must not inherit this person's Promise Tracker
+    # key (updates are posted as them): they paste their own key again.
+    submissions.revoke_all_tokens(s, target, actor=user, now=ctx.clock(), reason="password reset")
     access.audit(s, user, "user.reset_password", "user", target.user_id, ctx.clock())
     s.commit()
-    flash(request, "ok", f"New one-time password for {target.email} (shown once): {temp}")
-    return RedirectResponse(safe_back(field_str(data, "back"), "/admin/users"), status_code=303)
+    del data
+    return _otp_page(request, user, f"New password for {target.email}", target, temp)
+
+
+def _otp_page(request: Request, user: User, heading: str, target: User, otp: str) -> Response:
+    return page(
+        request,
+        "otp.html",
+        user,
+        {
+            "nav": "users",
+            "heading": heading,
+            "otp": otp,
+            "who": target.name or target.email,
+            "target_id": target.user_id,
+        },
+    )
 
 
 # --------------------------------------------------------------------------- settings

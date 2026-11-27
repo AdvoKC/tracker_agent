@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+import httpx
 import pytest
 
 from promise_monitor.api.submissions import (
@@ -221,7 +222,7 @@ def test_another_tokens_update_is_not_found(cfg: AppConfig, backend: FakeSubmiss
     assert backend.updates[uid]["state"] == "published"
 
 
-@pytest.mark.parametrize("bad", ["", "..", "a/b", "x?y=1", "a%2Fb"])
+@pytest.mark.parametrize("bad", ["", "..", "a/b", "x?y=1", "a%2Fb", "x:other", "a\nb", "é"])
 def test_update_ids_are_one_path_segment(
     cfg: AppConfig, backend: FakeSubmissionBackend, bad: str
 ) -> None:
@@ -248,3 +249,35 @@ def test_http_base_url_is_refused(cfg: AppConfig) -> None:
         cfg.tunables.submissions.model_validate(
             {**cfg.tunables.submissions.model_dump(), "base_url": "http://pt.test/x"}
         )
+
+
+def test_a_malformed_update_id_from_the_backend_is_refused(
+    cfg: AppConfig, backend: FakeSubmissionBackend
+) -> None:
+    real = backend.handle
+
+    def bad_id(request: httpx.Request) -> httpx.Response:
+        resp = real(request)
+        body = resp.json()
+        body["data"]["update_id"] = "x:other-update"
+        return httpx.Response(resp.status_code, json=body)
+
+    backend.handle = bad_id  # type: ignore[method-assign]
+    with pytest.raises(SubmissionError, match="unexpected"):
+        client(cfg, backend).publish(payload(), idempotency_key="k")
+
+
+def test_huge_answers_are_cut_off(cfg: AppConfig, backend: FakeSubmissionBackend) -> None:
+    backend.handle = lambda _r: httpx.Response(200, content=b"x" * 300_000)  # type: ignore[method-assign,assignment]
+    with pytest.raises(SubmissionError, match="too large"):
+        client(cfg, backend).whoami()
+
+
+def test_backend_error_text_is_bounded(cfg: AppConfig, backend: FakeSubmissionBackend) -> None:
+    errors = [{"field": "f" * 500, "message": "m" * 5000}] * 50
+    backend.handle = lambda _r: httpx.Response(  # type: ignore[method-assign,assignment]
+        422, json={"success": False, "data": {"errors": errors}, "message": "bad"}
+    )
+    with pytest.raises(SubmissionError) as exc:
+        client(cfg, backend).whoami()
+    assert len(str(exc.value)) < 400

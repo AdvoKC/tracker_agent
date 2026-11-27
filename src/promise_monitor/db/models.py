@@ -511,7 +511,7 @@ class PtToken(Base):
     """A coordinator's Promise Tracker submission token (issued by the backend, PRD §8d).
 
     Only the Fernet ciphertext is stored; the token is never shown again or logged. One active
-    (``revoked_at IS NULL``) token per user; replacing one revokes the old row.
+    (``revoked_at`` and ``superseded_at`` NULL) token per user; a new one supersedes the old.
     """
 
     __tablename__ = "pt_tokens"
@@ -531,9 +531,14 @@ class PtToken(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Replaced by a newer key: no longer used to publish, still used to check and unpublish
+    # the updates it published. ``revoked_at`` (removed, reset, disabled) stops all use.
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-SUBMISSION_STATES = ("pending_review", "published", "rejected", "withdrawn")
+# "sending" = reserved before the network call (one publish per article, even across
+# workers); it stays when the outcome is unknown so only the same person+key can retry.
+SUBMISSION_STATES = ("pending_review", "sending", "published", "rejected", "withdrawn")
 
 
 class PtSubmission(Base):

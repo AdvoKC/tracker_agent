@@ -498,6 +498,7 @@ async def write_update(
             rating=field_str(data, "rating"),
             urls_raw=field_str(data, "urls"),
             now=ctx.clock(),
+            daily_cap=ctx.cfg(s).tunables.review.briefs_per_user_per_day,
         )
         s.commit()
     except AccessError as exc:

@@ -26,9 +26,12 @@ from sqlalchemy.orm import Session
 from promise_monitor.db.models import Meter, PromiseIndex, PromiseSnapshot, PtSubmission
 
 LQ, RQ = "\u2018", "\u2019"  # the curly single quotes AdvoKC uses around the rating
+# Matched against whitespace-COLLAPSED text, and no two parts can match the same characters
+# (single optional spaces, words separated by exactly one space): linear time on any input.
+# (The previous pattern backtracked catastrophically on long runs of spaces.)
 CLOSER = re.compile(
-    r"this promise is (?P<now>now )?rated,?\s*[\u2018'\"\u201c]\s*(?P<label>[a-z ]+?)"
-    r"\s*\.?\s*[\u2019'\"\u201d]\s*\.?\s*$",
+    r"this promise is (?P<now>now )?rated,? ?[\u2018'\"\u201c] ?(?P<label>[a-z]+(?: [a-z]+)*)"
+    r" ?\.? ?[\u2019'\"\u201d] ?\.?$",
     re.IGNORECASE,
 )
 _HAS_CLOSER = re.compile(r"this promise(?:'s)? (?:is )?rat", re.IGNORECASE)
@@ -40,7 +43,7 @@ def house_closer(label: str, *, now: bool = False) -> str:
 
 def closer_issue(body_plain: str, current_label: str, status_changed: bool) -> str | None:
     """None if the body ends with the house closer naming the current rating, else the problem."""
-    m = CLOSER.search(body_plain.strip())
+    m = CLOSER.search(" ".join(body_plain.split()))
     expected = house_closer(current_label)
     if m is None:
         return f"house style: the body must end with the closing line: {expected}"

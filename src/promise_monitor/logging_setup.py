@@ -6,7 +6,9 @@ so every line carries them (PRD §5.5).
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import re
 import sys
 from datetime import UTC, date, datetime, timedelta
@@ -33,10 +35,16 @@ def log_file_for(log_dir: Path, now: datetime | None = None) -> Path:
     return log_dir / f"{day}.jsonl"
 
 
+def _private(p: Path, mode: int) -> None:
+    with contextlib.suppress(OSError):  # e.g. owned by another user: logging still works
+        os.chmod(p, mode)
+
+
 def configure_logging(log_dir: Path, level: str = "INFO", *, console: bool = True) -> Path:
     """Configure stdlib logging + structlog. Returns the JSONL file path in use."""
     log_dir.mkdir(parents=True, exist_ok=True)
     path = log_file_for(log_dir)
+    _private(log_dir, 0o700)
 
     shared: list[structlog.typing.Processor] = [
         structlog.contextvars.merge_contextvars,
@@ -47,6 +55,7 @@ def configure_logging(log_dir: Path, level: str = "INFO", *, console: bool = Tru
     ]
 
     file_handler = logging.FileHandler(path, encoding="utf-8")
+    _private(path, 0o600)  # logs name meters, runs and errors: owner-only
     file_handler.setFormatter(
         structlog.stdlib.ProcessorFormatter(
             processors=[
@@ -65,7 +74,10 @@ def configure_logging(log_dir: Path, level: str = "INFO", *, console: bool = Tru
             structlog.stdlib.ProcessorFormatter(
                 processors=[
                     structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-                    structlog.dev.ConsoleRenderer(colors=False),
+                    # plain tracebacks: never print frame locals (could hold a decrypted key)
+                    structlog.dev.ConsoleRenderer(
+                        colors=False, exception_formatter=structlog.dev.plain_traceback
+                    ),
                 ],
                 foreign_pre_chain=shared,
             )

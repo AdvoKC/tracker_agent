@@ -195,3 +195,39 @@ def test_never_more_than_100_words(ctx: QAContext) -> None:
     rep = check_article(HEADLINE, body, ctx)
     assert rep.word_count == 101
     assert any(i.startswith("word_count") for i in rep.issues)
+
+
+# ----------------------------------------------------------------------------- security review
+
+
+def test_closer_check_is_linear_on_hostile_whitespace(ctx: QAContext) -> None:
+    import time
+
+    from promise_monitor.house_style import closer_issue
+
+    started = time.monotonic()
+    closer_issue("this promise is rated, '" + " " * 200_000 + "x", "Kept", False)
+    assert time.monotonic() - started < 1.0  # was minutes (catastrophic backtracking)
+
+
+def test_oversized_text_is_refused_before_any_rule_runs(ctx: QAContext) -> None:
+    found = issues(ctx, BODY + " " * 10_000)
+    assert found and found[0].startswith("length:")
+    assert issues(ctx, BODY, "x" * 400)[0].startswith("length:")
+
+
+@pytest.mark.parametrize(
+    "sneaky",
+    [
+        "[the approval notice][r]",  # reference link (definition appended below)
+        "[the approval notice](//evil.example/x 'Kano')",  # title + scheme-relative
+        '[the approval notice](https:evil.example "t")',  # scheme without //
+        "![chart](https://evil.example/pixel.png)",  # image
+        "<https://evil.example/auto>",  # autolink
+    ],
+)
+def test_every_rendered_link_must_be_a_verified_inline_link(ctx: QAContext, sneaky: str) -> None:
+    body = BODY.replace("The committee has not", f"See {sneaky}. The committee has not")
+    if "][r]" in sneaky:
+        body += "\n\n[r]: //evil.example/phish"
+    assert any(i.startswith("links:") for i in issues(ctx, body)), body

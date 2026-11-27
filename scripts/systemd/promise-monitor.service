@@ -5,6 +5,9 @@ Documentation=file://@REPO@/docs/RUNBOOK.md
 OnFailure=promise-monitor-alert.service
 
 [Service]
+# Files it creates (logs) are owner-only; it can never gain privileges.
+UMask=0077
+NoNewPrivileges=yes
 Type=oneshot
 WorkingDirectory=@REPO@
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

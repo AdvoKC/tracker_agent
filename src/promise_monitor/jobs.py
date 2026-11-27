@@ -8,7 +8,10 @@ are stored in ``jobs``. Exit code 3 = the run lock was busy → state ``busy``.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import shutil
+import signal
 import subprocess
 import threading
 import uuid
@@ -55,16 +58,25 @@ Launcher = Callable[[list[str], Path], tuple[int, str]]
 
 def default_launcher(argv: list[str], cwd: Path) -> tuple[int, str]:
     uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
-    proc = subprocess.run(  # noqa: S603 (fixed whitelist argv, no shell)
+    # Own process group, so a timeout kills uv AND the promise-monitor child it started
+    # (an orphan would keep holding the run lock and silently skip the daily runs).
+    proc = subprocess.Popen(  # noqa: S603 (fixed whitelist argv, no shell)
         [uv, "run", "--frozen", "promise-monitor", *argv],
         cwd=cwd,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
-        timeout=3 * 3600,
-        check=False,
+        start_new_session=True,
     )
-    return proc.returncode, (proc.stdout + proc.stderr)[-OUTPUT_TAIL:]
+    try:
+        out, _ = proc.communicate(timeout=3 * 3600)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+        out = (out or "") + "\n[killed: the job ran longer than 3 hours]"
+    return proc.returncode, (out or "")[-OUTPUT_TAIL:]
 
 
 def recover_lost(session: Session, now: datetime) -> int:
@@ -129,6 +141,7 @@ def start_job(
             created_at=now,
         )
         s.add(job)
+        s.flush()  # assigns job_id, so the audit row points at the job
         access.audit(s, actor, f"job.{kind}", "job", job.job_id, now, after={"target": target})
         s.commit()
         job_id, argv = job.job_id, list(job.argv)

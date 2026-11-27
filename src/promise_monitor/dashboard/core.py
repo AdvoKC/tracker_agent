@@ -3,8 +3,10 @@ flash messages, page rendering and small helpers. Routers live in ``dashboard/ro
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -27,6 +29,8 @@ from promise_monitor.settings_store import effective_config
 from promise_monitor.submissions import ClientFactory, TokenBox
 
 MAX_FAILS, LOCK_SECONDS = 5, 15 * 60
+MAX_THROTTLE_KEYS = 10_000  # bounded memory: old keys are pruned first
+SESSION_MAX_AGE = 12 * 3600  # absolute: sign in again 12 h after signing in
 _DOMAIN = re.compile(r"^(?=.{4,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$")
 
 
@@ -50,6 +54,11 @@ class Throttle:
 
     def fail(self, key: str, now: float) -> None:
         self.fails.setdefault(key, []).append(now)
+        if len(self.fails) > MAX_THROTTLE_KEYS:
+            for k in [k for k, ts in self.fails.items() if not ts or now - ts[-1] >= LOCK_SECONDS]:
+                del self.fails[k]
+            while len(self.fails) > MAX_THROTTLE_KEYS:  # still full: drop the oldest entries
+                del self.fails[next(iter(self.fails))]
 
     def clear(self, key: str) -> None:
         self.fails.pop(key, None)
@@ -104,7 +113,22 @@ def csrf_token(request: Request) -> str:
 
 
 def flash(request: Request, kind: str, msg: str) -> None:
-    request.session.setdefault("flash", []).append([kind, msg])
+    # Reassign (not .append) so the session is marked modified and the message is kept.
+    request.session["flash"] = [*request.session.get("flash", []), [kind, msg]]
+
+
+def session_fingerprint(user: User) -> str:
+    """Changes whenever the password or role changes: older sessions then stop working
+    (logout everywhere on password change, admin reset or role change)."""
+    raw = f"{user.user_id}|{user.password_hash}|{user.role}".encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def start_session(request: Request, user: User) -> None:
+    request.session.clear()  # fresh session on login (fixation)
+    request.session["uid"] = str(user.user_id)
+    request.session["sv"] = session_fingerprint(user)
+    request.session["at"] = int(time.time())
 
 
 def page(
@@ -140,8 +164,15 @@ def current_user(request: Request, s: Session = Depends(db)) -> User:
         user = s.get(User, uuid.UUID(uid)) if uid else None
     except ValueError:
         user = None
-    if user is None or not user.active:
-        request.session.pop("uid", None)
+    started = request.session.get("at")
+    if (
+        user is None
+        or not user.active
+        or not secrets.compare_digest(str(request.session.get("sv", "")), session_fingerprint(user))
+        or not isinstance(started, int)
+        or time.time() - started > SESSION_MAX_AGE
+    ):
+        request.session.clear()
         raise RedirectError("/login")
     if user.must_change_password and request.url.path not in ("/account/password", "/logout"):
         raise RedirectError("/account/password")

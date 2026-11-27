@@ -153,11 +153,11 @@ class PromiseTrackerClient:
         return _parse(MeterPage, self.get_data(path), path)
 
     def state(self, name: str) -> MeterPage:
-        path = f"state/{quote(name)}"
+        path = f"state/{quote(name, safe='')}"
         return _parse(MeterPage, self.get_data(path), path)
 
     def state_tenures(self, name: str, kind: MeterType) -> list[MeterSummary]:
-        path = f"state/{quote(name)}/tenures"
+        path = f"state/{quote(name, safe='')}/tenures"
         data = self.get_data(path, params={"kind": kind})
         return _parse_list(MeterSummary, data, path)
 

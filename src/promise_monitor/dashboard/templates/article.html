@@ -61,7 +61,10 @@
   {% if a.decision_note %}<p class="small muted">Note: {{ a.decision_note }}</p>{% endif %}
   {% if sendable %}
   <h2>Promise Tracker</h2>
-  {% if submission %}
+  {% if submission and submission.remote_state == 'sending' %}
+  <div class="callout warn compact small"><span><strong>Not sure the last publish went through</strong> ({{ submission.error or 'no answer from Promise Tracker' }}). Press Publish again to check: it can never go live twice.</span></div>
+  {% endif %}
+  {% if submission and submission.remote_state != 'sending' %}
   <p>{{ live_state(submission.remote_state) }} <span class="muted small">published {{ local(submission.submitted_at) }}</span></p>
   {% if submission.remote_state == 'published' %}<p><a href="{{ promise_url }}" rel="noopener noreferrer" target="_blank">View the promise on Promise Tracker</a> {{ icon('external') }}</p>{% endif %}
   {% if submission.rating_from and submission.rating_to and submission.rating_from != submission.rating_to %}<p class="small">Changed the promise's rating: {{ rating_labels.get(submission.rating_from, submission.rating_from) }} → <strong>{{ rating_labels.get(submission.rating_to, submission.rating_to) }}</strong></p>{% endif %}

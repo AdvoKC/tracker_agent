@@ -95,8 +95,8 @@ def run_draft_loop(
     for attempt in range(cfg.max_rewrites + 1):
         out.attempts = attempt + 1
         payload = dict(writer_input)
-        if feedback:
-            payload["editor_feedback"] = feedback
+        if feedback:  # bounded: LLM-chosen URLs are echoed here
+            payload["editor_feedback"] = [f[:300] for f in feedback[:15]]
         system, user = wp.render(
             min_words=str(cfg.min_words),
             max_words=str(cfg.max_words),

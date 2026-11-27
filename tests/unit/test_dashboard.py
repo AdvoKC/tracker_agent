@@ -277,7 +277,10 @@ def test_superadmin_adds_user_with_one_time_password(
             "csrf": csrf(app_client, "/admin/users"),
         },
     )
-    m = re.search(r"One-time password \(shown once, share it privately\): ([A-Za-z0-9_-]+)", r.text)
+    m = re.search(
+        r"One-time password \(shown once, share it privately\): <code>([A-Za-z0-9_-]+)</code>",
+        r.text,
+    )
     assert m
     with factory() as s:
         u = s.scalars(select(User).where(User.email == "chidi@x.ng")).one()
@@ -349,3 +352,78 @@ def test_form_parsers() -> None:
     ]
     with pytest.raises(access.AccessError):
         parse_outlets("promisetracker.ng | PT")
+
+
+# ----------------------------------------------------------------------------- security review
+
+
+def _second_client(app_client: TestClient) -> TestClient:
+    return TestClient(app_client.app, base_url="http://localhost")
+
+
+def test_password_change_ends_every_other_session(
+    app_client: TestClient, world: dict[str, uuid.UUID]
+) -> None:
+    login(app_client, "admin@x.ng")
+    with _second_client(app_client) as other:
+        login(other, "admin@x.ng")
+        assert other.get("/overview", follow_redirects=False).status_code == 200
+        new = "a-brand-new-passphrase"
+        app_client.post(
+            "/account/password",
+            data={
+                "current": PW,
+                "new": new,
+                "again": new,
+                "csrf": csrf(app_client, "/account/password"),
+            },
+        )
+        # the session that changed it stays; the other one is signed out
+        assert app_client.get("/overview", follow_redirects=False).status_code == 200
+        r = other.get("/overview", follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/login"
+
+
+def test_admin_reset_ends_the_users_sessions_and_otp_never_enters_the_cookie(
+    app_client: TestClient, factory: sessionmaker[Session], world: dict[str, uuid.UUID]
+) -> None:
+    with _second_client(app_client) as victim:
+        login(victim, "amina@x.ng")
+        login(app_client, "admin@x.ng")
+        with factory() as s:
+            amina = s.scalars(select(User).where(User.email == "amina@x.ng")).one()
+        r = app_client.post(
+            f"/admin/users/{amina.user_id}/reset",
+            data={"csrf": csrf(app_client, "/admin/users")},
+        )
+        m = re.search(r"<code>([A-Za-z0-9_-]+)</code>", r.text)
+        assert m and r.status_code == 200
+        otp = m.group(1)
+        cookie = r.headers.get("set-cookie", "") + str(app_client.cookies.get("pm_session"))
+        assert otp not in cookie  # shown in the page only
+        nxt = victim.get("/overview", follow_redirects=False)
+        assert nxt.status_code == 303 and nxt.headers["location"] == "/login"
+
+
+def test_sessions_expire_twelve_hours_after_sign_in(
+    app_client: TestClient, world: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from promise_monitor.dashboard import core
+
+    login(app_client, "admin@x.ng")
+    assert app_client.get("/overview", follow_redirects=False).status_code == 200
+    later = time.time() + core.SESSION_MAX_AGE + 60
+    monkeypatch.setattr(time, "time", lambda: later)
+    r = app_client.get("/overview", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+
+
+def test_login_throttle_memory_is_bounded() -> None:
+    from promise_monitor.dashboard import core
+
+    t = core.Throttle()
+    for i in range(core.MAX_THROTTLE_KEYS + 500):
+        t.fail(f"user{i}@x.ng", 0.0)
+    assert len(t.fails) <= core.MAX_THROTTLE_KEYS

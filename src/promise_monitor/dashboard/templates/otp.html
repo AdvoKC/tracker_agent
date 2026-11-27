@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}One-time password{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>{{ heading }}</h1>
+  <p>One-time password (shown once, share it privately): <code>{{ otp }}</code></p>
+  <p class="small muted">It is not stored anywhere readable and won't be shown again. {{ who }} must change it at first sign-in.</p>
+  <p><a href="/admin/users/{{ target_id }}">Continue to the user</a></p>
+</div>
+{% endblock %}

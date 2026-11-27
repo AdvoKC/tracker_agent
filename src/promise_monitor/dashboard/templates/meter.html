@@ -52,8 +52,8 @@
     <tbody>
     {% for a in assignments %}
     <tr>
-      <td>{% if user.role == 'superadmin' %}<a href="/admin/users/{{ a.user_id }}">{{ a.name }}</a>{% else %}{{ a.name }}{% endif %}<div class="muted small">{{ a.email }}</div></td>
-      <td><span class="pill">{{ a.kind }}</span>{% if a.upcoming %} <span class="pill">upcoming</span>{% endif %}{% if a.reason %}<div class="muted small">{{ a.reason }}</div>{% endif %}</td>
+      <td>{% if user.role == 'superadmin' %}<a href="/admin/users/{{ a.user_id }}">{{ a.name }}</a>{% else %}{{ a.name }}{% endif %}{% if user.role == 'superadmin' %}<div class="muted small">{{ a.email }}</div>{% endif %}</td>
+      <td><span class="pill">{{ a.kind }}</span>{% if a.upcoming %} <span class="pill">upcoming</span>{% endif %}{% if a.reason and user.role == 'superadmin' %}<div class="muted small">{{ a.reason }}</div>{% endif %}</td>
       <td class="small">{{ a.window }}</td>
       {% if user.role == 'superadmin' %}<td><form method="post" action="/assignments/{{ a.id }}/revoke"><input type="hidden" name="back" value="/meters/{{ meter.id }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="danger" type="submit" data-confirm="Revoke this access now?">Revoke</button></form></td>{% endif %}
     </tr>

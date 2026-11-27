@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from promise_monitor.config import NewsSourcesConfig
 
 _TRACKING_PREFIXES = ("utm_", "fbclid", "gclid", "mc_", "ref", "amp")
+_HOST_OK = re.compile(r"[a-z0-9.-]{1,253}")  # ASCII host names only (IDNs arrive as xn--)
 
 
 def normalize_url(url: str) -> str | None:
@@ -15,12 +17,18 @@ def normalize_url(url: str) -> str | None:
         parts = urlsplit(url.strip())
     except ValueError:
         return None
-    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+    try:
+        hostname, port_num = parts.hostname, parts.port  # .port raises on e.g. :99999
+    except ValueError:
         return None
-    host = parts.hostname.lower()
+    if parts.scheme.lower() not in ("http", "https") or not hostname:
+        return None
+    host = hostname.lower()
+    if not _HOST_OK.fullmatch(host):  # e.g. "evil.com\.ng": browsers see another host
+        return None
     if host.startswith("www."):
         host = host[4:]
-    port = f":{parts.port}" if parts.port and parts.port not in (80, 443) else ""
+    port = f":{port_num}" if port_num and port_num not in (80, 443) else ""
     query = urlencode(
         [(k, v) for k, v in parse_qsl(parts.query) if not k.lower().startswith(_TRACKING_PREFIXES)]
     )

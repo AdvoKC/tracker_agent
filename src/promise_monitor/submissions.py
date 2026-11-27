@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from promise_monitor import access
@@ -46,6 +47,7 @@ from promise_monitor.api.submissions import (
     SubmissionClient,
     SubmissionError,
     SubmissionPayload,
+    SubmissionUnavailableError,
     UpdateStatus,
 )
 from promise_monitor.config import AppConfig, Settings
@@ -109,17 +111,51 @@ def _aware(dt: datetime | None) -> datetime | None:
     return dt.replace(tzinfo=UTC) if dt is not None and dt.tzinfo is None else dt
 
 
+def usable(tok: PtToken | None, now: datetime) -> bool:
+    """Not revoked and not expired (a superseded key is still usable for its own updates)."""
+    if tok is None or tok.revoked_at is not None:
+        return False
+    expires = _aware(tok.expires_at)
+    return expires is None or expires > now
+
+
 def active_token(session: Session, user_id: uuid.UUID, now: datetime) -> PtToken | None:
+    """The user's current key: the one new publishes use."""
     tok = session.scalars(
         select(PtToken)
-        .where(PtToken.user_id == user_id, PtToken.revoked_at.is_(None))
+        .where(
+            PtToken.user_id == user_id,
+            PtToken.revoked_at.is_(None),
+            PtToken.superseded_at.is_(None),
+        )
         .order_by(PtToken.id.desc())
         .limit(1)
     ).first()
-    if tok is None:
-        return None
-    expires = _aware(tok.expires_at)
-    return None if expires is not None and expires <= now else tok
+    return tok if usable(tok, now) else None
+
+
+def revoke_all_tokens(
+    session: Session, target: User, *, actor: User, now: datetime, reason: str
+) -> int:
+    """Stop every saved key of ``target`` (password reset, disable, role change), so nobody
+    who takes over the account here can publish with that person's key."""
+    n = 0
+    for tok in session.scalars(
+        select(PtToken).where(PtToken.user_id == target.user_id, PtToken.revoked_at.is_(None))
+    ):
+        tok.revoked_at, n = now, n + 1
+    if n:
+        access.audit(
+            session,
+            actor,
+            "pt_token.revoke",
+            "user",
+            target.user_id,
+            now,
+            after={"keys": n, "reason": reason},
+        )
+    session.flush()
+    return n
 
 
 def save_token(
@@ -135,13 +171,22 @@ def save_token(
     if box is None:
         raise AccessError("PM_TOKEN_KEY isn't set on the server; ask the administrator")
     raw = raw.strip()
-    if not 16 <= len(raw) <= 512 or any(c.isspace() for c in raw):
+    if (
+        not 16 <= len(raw) <= 512
+        or not raw.isascii()
+        or not raw.isprintable()
+        or any(c.isspace() for c in raw)
+    ):
         raise AccessError("that doesn't look like a Promise Tracker API key")
     try:
         with client_for(raw) as client:
             info = client.whoami()
     except SubmissionError as exc:
         raise AccessError(f"token check failed: {exc}") from None
+    try:
+        meter_ids = sorted({str(uuid.UUID(m)) for m in info.meter_ids})
+    except ValueError:
+        raise AccessError("token check failed: unexpected meter ids from Promise Tracker") from None
     holder_email = _email(info.email)
     if holder_email is None:
         raise AccessError("Promise Tracker didn't say which account this API key belongs to")
@@ -156,15 +201,19 @@ def save_token(
     if expires is not None and expires <= now:
         raise AccessError("this token has already expired")
     for old in session.scalars(
-        select(PtToken).where(PtToken.user_id == user.user_id, PtToken.revoked_at.is_(None))
+        select(PtToken).where(
+            PtToken.user_id == user.user_id,
+            PtToken.revoked_at.is_(None),
+            PtToken.superseded_at.is_(None),
+        )
     ):
-        old.revoked_at = now
+        old.superseded_at = now  # still checks/unpublishes the updates it published
     tok = PtToken(
         user_id=user.user_id,
         token_ciphertext=box.encrypt(raw),
         remote_token_id=info.token_id,
         last4=raw[-4:],
-        meter_ids=sorted({str(uuid.UUID(m)) for m in info.meter_ids}),
+        meter_ids=meter_ids,
         scopes=sorted(set(info.scopes)),
         holder_name=(info.holder_name or "")[:255] or None,
         holder_email=holder_email,
@@ -240,9 +289,21 @@ def blockers(
     if art.state not in SENDABLE_STATES:
         return ["only approved articles can be published"]
     sent = submission_for(session, art.article_id)
-    if sent is not None:
-        return [f"already {_live_label(sent)} on Promise Tracker"]
     out: list[str] = []
+    if sent is not None and sent.remote_state != "sending":
+        return [f"already {_live_label(sent)} on Promise Tracker"]
+    if sent is not None and sent.submitted_by != user.user_id:
+        return [
+            "another coordinator's publish of this update has an unknown outcome; only they "
+            "can retry it (it will never go live twice)"
+        ]
+    if sent is not None:
+        reserved = session.get(PtToken, sent.token_row_id)
+        if not usable(reserved, now) or (reserved and key_owner_issue(reserved, user)):
+            out.append(
+                "your earlier publish attempt used an API key that was since removed or "
+                "expired; ask Promise Tracker whether it went live before writing a new update"
+            )
     if not cfg.tunables.submissions.enabled:
         out.append("publishing to Promise Tracker is switched off (submissions.enabled)")
     if not access.active_assignments(session, now, meter_id=art.meter_id, user_id=user.user_id):
@@ -259,6 +320,8 @@ def blockers(
         owner = key_owner_issue(tok, user)
         if owner:
             out.append(owner)
+        if SCOPE not in (tok.scopes or []):
+            out.append(f"your API key lacks the {SCOPE} scope; save your key again")
         if str(art.meter_id) not in tok.meter_ids:
             out.append("your Promise Tracker API key doesn't cover this meter")
         if plan.rerates and RATE_SCOPE not in (tok.scopes or []):
@@ -274,9 +337,12 @@ def blockers(
 
 
 def _live_label(sub: PtSubmission) -> str:
-    return {"published": "published", "withdrawn": "unpublished", "rejected": "taken down"}.get(
-        sub.remote_state, sub.remote_state.replace("_", " ")
-    )
+    return {
+        "published": "published",
+        "withdrawn": "unpublished",
+        "rejected": "taken down",
+        "sending": "being published (outcome unknown)",
+    }.get(sub.remote_state, sub.remote_state.replace("_", " "))
 
 
 def target_blockers(session: Session, art: Article) -> list[str]:
@@ -376,7 +442,8 @@ def build_payload(session: Session, art: Article) -> SubmissionPayload:
     body = for_promise_page(art.body_markdown, promise_url)
     sources = [
         SourceRef(
-            url=src.final_url or src.url,
+            # the URL the coordinator vetted, never a redirect target nobody saw
+            url=src.url,
             title=src.title or src.search_title,
             publisher=src.publisher,
             published_date=src.published_date.isoformat() if src.published_date else None,
@@ -403,17 +470,52 @@ def build_payload(session: Session, art: Article) -> SubmissionPayload:
     )
 
 
-def _token_for(
-    session: Session, actor: User, now: datetime, box: TokenBox | None
-) -> tuple[PtToken, str]:
+def _decrypt(tok: PtToken, box: TokenBox | None) -> str:
     if box is None:
         raise AccessError("PM_TOKEN_KEY isn't set on the server")
-    tok = active_token(session, actor.user_id, now)
-    if tok is None:
-        raise AccessError(
-            "add your Promise Tracker API key first (Account → Promise Tracker API key)"
-        )
-    return tok, box.decrypt(tok.token_ciphertext)
+    return box.decrypt(tok.token_ciphertext)
+
+
+def _definite(exc: SubmissionError) -> bool:
+    """True when Promise Tracker certainly did NOT publish (a 4xx answer we understand).
+    Timeouts, 5xx and 409 idempotency conflicts leave the outcome unknown."""
+    return exc.status is not None and 400 <= exc.status < 500 and exc.status != 409
+
+
+def _reserve(
+    session: Session,
+    art: Article,
+    actor: User,
+    tok: PtToken,
+    digest: str,
+    plan: RatingPlan,
+    now: datetime,
+) -> PtSubmission:
+    """Claim the article BEFORE the network call. ``pt_submissions.article_id`` is UNIQUE, so
+    a second publish (another click, another worker, another coordinator) fails here."""
+    sub = PtSubmission(
+        article_id=art.article_id,
+        meter_id=art.meter_id,
+        promise_id=art.promise_id,
+        submitted_by=actor.user_id,
+        token_row_id=tok.id,
+        payload_sha256=digest,
+        body_text=plain_text(art.body_markdown),
+        remote_id=f"pending:{art.article_id}",
+        remote_state="sending",
+        remote_update_id=None,
+        reviewer_note=None,
+        rating_from=plan.before,
+        rating_to=plan.after,
+        submitted_at=now,
+    )
+    session.add(sub)
+    try:
+        session.commit()  # visible to every other request before we call Promise Tracker
+    except IntegrityError:
+        session.rollback()
+        raise AccessError("Not published: this update is already being published") from None
+    return sub
 
 
 def publish(
@@ -430,6 +532,9 @@ def publish(
     """Publish ``art`` live. Raises AccessError (already audited) when refused or failed.
 
     A re-rating update also needs ``rating_confirmed`` (the dashboard's second tick box).
+    The article is reserved (a ``sending`` row, committed) before the network call: a
+    definite refusal removes the reservation; an unknown outcome keeps it so that only the
+    same person, with the same key, can retry (same idempotency key: never live twice).
     The caller should COMMIT after an AccessError too, so the audit row is kept.
     """
     why = blockers(session, art, actor, cfg, now, box=box)
@@ -442,15 +547,25 @@ def publish(
     if why:
         _audit(session, actor, "pt_update.refused", art, now, {"reasons": why})
         raise AccessError("Not published: " + "; ".join(why))
-    tok, raw = _token_for(session, actor, now, box)
     payload = build_payload(session, art)
     digest = hashlib.sha256(
         json.dumps(payload.model_dump(mode="json"), sort_keys=True).encode()
     ).hexdigest()
+    sub = submission_for(session, art.article_id)
+    if sub is None:  # first attempt: the actor's current key
+        tok = active_token(session, actor.user_id, now)
+        assert tok is not None  # blockers checked it
+        raw = _decrypt(tok, box)
+        sub = _reserve(session, art, actor, tok, digest, plan, now)
+    else:  # retry of an unknown outcome: the SAME key (blockers checked it's still usable)
+        reserved = session.get(PtToken, sub.token_row_id)
+        assert reserved is not None
+        raw = _decrypt(reserved, box)
     try:
         with client_for(raw) as client:
             receipt = client.publish(payload, idempotency_key=str(art.article_id))
     except RatingMovedError as exc:
+        session.delete(sub)
         _audit(
             session,
             actor,
@@ -466,59 +581,39 @@ def publish(
             "write a new update."
         ) from None
     except SubmissionError as exc:
+        definite = _definite(exc) and not isinstance(exc, SubmissionUnavailableError)
+        if definite:
+            session.delete(sub)
+        else:
+            sub.error = f"outcome unknown: {str(exc)[:250]}"
         _audit(
             session,
             actor,
             "pt_update.failed",
             art,
             now,
-            {"status": exc.status, "error": str(exc)[:300]},
+            {"status": exc.status, "error": str(exc)[:300], "outcome_known": definite},
         )
         log.warning("publish_failed", article_id=str(art.article_id), status=exc.status)
-        raise AccessError(f"Not published: {exc}") from None
+        if definite:
+            raise AccessError(f"Not published: {exc}") from None
+        raise AccessError(
+            f"Not sure it was published ({exc}). Press Publish again to check: it can never "
+            "go live twice."
+        ) from None
+    sub.remote_id = sub.remote_update_id = receipt.update_id
+    sub.payload_sha256, sub.error, sub.last_checked_at = digest, None, now
     if receipt.state != "published":
         # This key's update exists but was taken down earlier (our record of it was lost):
         # the backend never publishes it twice, and neither do we.
-        session.add(
-            PtSubmission(
-                article_id=art.article_id,
-                meter_id=art.meter_id,
-                promise_id=art.promise_id,
-                submitted_by=actor.user_id,
-                token_row_id=tok.id,
-                payload_sha256=digest,
-                body_text=plain_text(art.body_markdown),
-                remote_id=receipt.update_id,
-                remote_state="withdrawn",
-                remote_update_id=receipt.update_id,
-                reviewer_note=None,
-                rating_from=plan.before,
-                rating_to=plan.after,
-                submitted_at=now,
-            )
-        )
+        sub.remote_state = "withdrawn"
         _audit(session, actor, "pt_update.failed", art, now, {"error": "already taken down"})
         raise AccessError(
             "Not published: this update was published before and taken down; "
             "it can't be published again. Write a new update."
         )
-    sub = PtSubmission(
-        article_id=art.article_id,
-        meter_id=art.meter_id,
-        promise_id=art.promise_id,
-        submitted_by=actor.user_id,
-        token_row_id=tok.id,
-        payload_sha256=digest,
-        body_text=plain_text(art.body_markdown),
-        remote_id=receipt.update_id,
-        remote_state="published",
-        remote_update_id=receipt.update_id,
-        reviewer_note=None,
-        rating_from=plan.before,
-        rating_to=receipt.promise_status or plan.after,
-        submitted_at=now,
-    )
-    session.add(sub)
+    sub.remote_state = "published"
+    sub.rating_to = receipt.promise_status or plan.after
     art.state, art.published_at = "published", _aware(receipt.published_at) or now
     session.flush()
     _audit(
@@ -538,6 +633,17 @@ def publish(
     return sub
 
 
+def key_for_update(
+    session: Session, sub: PtSubmission, actor: User, now: datetime
+) -> PtToken | None:
+    """The key that can act on ``sub``: the publisher's key that published it (even if since
+    superseded), else the actor's current key (if Promise Tracker scopes by account)."""
+    original = session.get(PtToken, sub.token_row_id)
+    if original is not None and original.user_id == actor.user_id and usable(original, now):
+        return original
+    return active_token(session, actor.user_id, now)
+
+
 def unpublish_blockers(
     session: Session, art: Article, user: User, cfg: AppConfig, now: datetime
 ) -> list[str]:
@@ -549,7 +655,12 @@ def unpublish_blockers(
         out.append("publishing to Promise Tracker is switched off (submissions.enabled)")
     if not access.active_assignments(session, now, meter_id=art.meter_id, user_id=user.user_id):
         out.append("only a coordinator currently assigned to this meter can unpublish it")
-    tok = active_token(session, user.user_id, now)
+    if sub.submitted_by != user.user_id:
+        out.append(
+            "only the person who published it can unpublish it here (it was posted as them); "
+            "otherwise ask a Promise Tracker editor"
+        )
+    tok = key_for_update(session, sub, user, now)
     if tok is None:
         out.append("add your Promise Tracker API key first (Account → Promise Tracker API key)")
     else:
@@ -581,8 +692,9 @@ def unpublish(
         _audit(session, actor, "pt_update.unpublish_refused", art, now, {"reasons": why})
         raise AccessError("Not unpublished: " + "; ".join(why))
     sub = submission_for(session, art.article_id)
-    assert sub is not None
-    _tok, raw = _token_for(session, actor, now, box)
+    tok = key_for_update(session, sub, actor, now) if sub else None
+    assert sub is not None and tok is not None  # unpublish_blockers checked both
+    raw = _decrypt(tok, box)
     try:
         with client_for(raw) as client:
             st = client.unpublish(sub.remote_id)
@@ -597,6 +709,7 @@ def unpublish(
         )
         raise AccessError(f"Not unpublished: {exc}") from None
     if st.state != "unpublished":
+        _audit(session, actor, "pt_update.unpublish_failed", art, now, {"error": "still published"})
         raise AccessError("Promise Tracker still shows this update as published")
     sub.remote_state, sub.last_checked_at, sub.error = "withdrawn", now, None
     sub.reviewer_note = (note or "").strip()[:2000] or None
@@ -666,9 +779,10 @@ def poll(
     assert box is not None or not open_subs
     for sub in open_subs:
         tok = session.get(PtToken, sub.token_row_id)
-        expires = _aware(tok.expires_at) if tok else None
-        if tok is None or tok.revoked_at is not None or (expires is not None and expires <= now):
-            sub.error = "the publisher's token was replaced, removed or expired: status unknown"
+        if not usable(tok, now):  # superseded is fine; else the publisher's current key
+            tok = active_token(session, sub.submitted_by, now)
+        if tok is None or not usable(tok, now):
+            sub.error = "the publisher's API key was removed or expired: status unknown"
             sub.last_checked_at = now
             res.errors.append(f"update {sub.remote_id}: {sub.error}")
             continue

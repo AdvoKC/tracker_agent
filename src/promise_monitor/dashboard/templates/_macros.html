@@ -67,7 +67,7 @@
 </article>
 {%- endmacro %}
 {% macro live_state(s) -%}
-{%- set labels = {'published': ('published', 'live on Promise Tracker'), 'withdrawn': ('stale', 'unpublished'), 'rejected': ('rejected', 'taken down by Promise Tracker')} -%}
+{%- set labels = {'published': ('published', 'live on Promise Tracker'), 'withdrawn': ('stale', 'unpublished'), 'rejected': ('rejected', 'taken down by Promise Tracker'), 'sending': ('queued', 'outcome unknown')} -%}
 {%- set cls, label = labels.get(s, ('queued', s|replace('_', ' '))) -%}
 <span class="pill st-{{ cls }}">{{ label }}</span>
 {%- endmacro %}

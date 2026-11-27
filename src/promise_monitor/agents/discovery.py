@@ -20,6 +20,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Literal, Protocol
+from urllib.parse import quote
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -245,7 +246,7 @@ def list_endpoint(m: DiscoveredMeter) -> str:
         return f"meter/{m.id}/legislative/upper-chamber"
     if m.scope == "house":
         return f"meter/{m.id}/legislative/lower-chamber"
-    return f"meter/{m.id}/state/{m.state_name}"
+    return f"meter/{m.id}/state/{quote(m.state_name or '', safe=' ')}"  # API text: one segment
 
 
 def public_url(m: DiscoveredMeter, site: str) -> str:

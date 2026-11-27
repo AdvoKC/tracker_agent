@@ -16,6 +16,7 @@ from promise_monitor.dashboard.core import (
     form,
     get_ctx,
     page,
+    start_session,
 )
 from promise_monitor.db.models import User
 from promise_monitor.logging_setup import get_logger
@@ -54,8 +55,7 @@ async def login(request: Request, s: Session = Depends(db)) -> Response:
         flash(request, "err", "Wrong email or password.")
         return RedirectResponse("/login", status_code=303)
     ctx.throttle.clear(email)
-    request.session.clear()  # fresh session on login (fixation)
-    request.session["uid"] = str(user.user_id)
+    start_session(request, user)
     user.last_login_at = ctx.clock()
     access.audit(s, user, "user.login", "user", user.user_id, ctx.clock())
     s.commit()
@@ -89,7 +89,11 @@ async def change_password(
         field_str(data, "new"),
         field_str(data, "again"),
     )
-    if not access.verify_password(current, me.password_hash):
+    key, now_t = f"pw:{me.user_id}", time.monotonic()
+    if ctx.throttle.locked(key, now_t):
+        flash(request, "err", "Too many wrong attempts. Try again in 15 minutes.")
+    elif not access.verify_password(current, me.password_hash):
+        ctx.throttle.fail(key, now_t)
         flash(request, "err", "Current password is wrong.")
     elif new != again:
         flash(request, "err", "The new passwords don't match.")
@@ -104,6 +108,8 @@ async def change_password(
         me.must_change_password = False
         access.audit(s, me, "user.password", "user", me.user_id, ctx.clock())
         s.commit()
+        ctx.throttle.clear(key)
+        start_session(request, me)  # this session stays; every other one ends
         flash(request, "ok", "Password changed.")
         return RedirectResponse("/overview", status_code=303)
     return RedirectResponse("/account/password", status_code=303)

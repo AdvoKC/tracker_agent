@@ -59,7 +59,7 @@ Schema::create('agent_updates', function (Blueprint $t) {
     $t->string('unpublished_by', 10)->nullable(); // token | editor
     $t->text('note')->nullable();                 // reason given when unpublished
     $t->timestamps();
-    $t->unique(['token_id', 'idempotency_key']);
+    $t->unique('idempotency_key');               // across ALL keys: one article = one update
     $t->unique('promise_update_id');
 });
 ```
@@ -107,6 +107,11 @@ class AgentUpdate extends Model
     public function promiseUpdate(): BelongsTo
     {
         return $this->belongsTo(PromiseUpdate::class, 'promise_update_id')->withTrashed(); // ADAPT
+    }
+
+    public function token(): BelongsTo
+    {
+        return $this->belongsTo(SubmissionToken::class, 'token_id');
     }
 
     /** Live unless we recorded an unpublish, or an editor unpublished/deleted it in the admin. */
@@ -331,8 +336,9 @@ class AgentUpdateController extends Controller
         }
         $hash = hash('sha256', $request->getContent()); // our client re-sends byte-identical bodies
 
-        if ($existing = AgentUpdate::where('token_id', $t->id)->where('idempotency_key', $key)->first()) {
-            return $existing->payload_hash === $hash
+        if ($existing = AgentUpdate::where('idempotency_key', $key)->first()) {
+            $sameUser = $existing->token->user_id === $t->user_id;              // ADAPT
+            return $sameUser && $existing->payload_hash === $hash
                 ? $this->ok($this->receipt($existing))                 // 200: same update, never a 2nd
                 : $this->fail(409, 'Idempotency-Key reused with a different payload',
                     ['code' => 'idempotency_conflict']);
@@ -482,11 +488,13 @@ class AgentUpdateController extends Controller
         $promise->save();
     }
 
-    /** Only updates published with THIS token: anything else is a 404. */
+    /** Only updates published by THIS key's user (any of their keys): anything else is a 404. */
     private function own(Request $request, string $update): ?AgentUpdate
     {
         $t = $request->attributes->get('submissionToken');
-        return AgentUpdate::where('token_id', $t->id)->where('promise_update_id', $update)->first();
+        return AgentUpdate::where('promise_update_id', $update)
+            ->whereHas('token', fn ($q) => $q->where('user_id', $t->user_id))   // ADAPT
+            ->first();
     }
 
     private function receipt(AgentUpdate $a): array
@@ -522,7 +530,7 @@ class AgentUpdateController extends Controller
 }
 ```
 
-**Note on scope:** `show()` and `destroy()` only find updates published with the *same* token. If a coordinator's token is replaced, their older updates can no longer be unpublished through the API; an editor can still unpublish them in the admin. Our side keeps checking each update with the token it was published with, and stops when that token is revoked.
+**Note on scope:** `show()` and `destroy()` find updates published by the *same Promise Tracker user*, with any of their keys. When a key is replaced, its owner can still check and unpublish older updates. Another user's key gets 404. Our side checks each update with the key it was published with while that key is still valid, and otherwise with the publisher's current key.
 
 ## 8. Admin changes (small)
 

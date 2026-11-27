@@ -66,3 +66,12 @@ def test_shipped_config_covers_nigerian_outlets_off_ng() -> None:
         "https://peoplesgazette.com/x",
     ):
         assert allowed_outlet(url, s), url
+
+
+@pytest.mark.parametrize(
+    "url", ["https://x.ng:99999/a", "https://evil.com\\.ng/a", "https://ex ample.ng/a"]
+)
+def test_malformed_urls_normalize_to_none(url: str) -> None:
+    from promise_monitor.domain.urls import normalize_url
+
+    assert normalize_url(url) is None
