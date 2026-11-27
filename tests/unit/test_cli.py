@@ -11,8 +11,10 @@ runner = CliRunner()
 def test_help_lists_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for cmd in ("run", "discover", "publish", "check-config", "db-check", "version", "notify-test"):
+    for cmd in ("run", "discover", "news-scan", "write-update", "check-config", "notify-test"):
         assert cmd in result.output
+    for gone in ("publish", "verify", "review-sync", "shadow-report", "write-brief"):
+        assert f" {gone} " not in result.output
 
 
 def test_check_config_ok() -> None:
@@ -21,7 +23,9 @@ def test_check_config_ok() -> None:
     assert "states=37" in result.output
 
 
-@pytest.mark.parametrize("cmd", [["run"], ["publish"], ["monitor"], ["verify"], ["write"]])
+@pytest.mark.parametrize(
+    "cmd", [["run"], ["monitor"], ["news-scan"], ["write"], ["write-update", "--group", "x"]]
+)
 def test_db_commands_fail_cleanly_without_db(
     cmd: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

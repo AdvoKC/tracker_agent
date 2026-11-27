@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-Task = Literal["classifier", "news_scout", "verifier", "writer", "editor", "default"]
+Task = Literal["news_scout", "writer", "default"]
 Tool = Literal["WebSearch", "WebFetch"]
 
 

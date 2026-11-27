@@ -1,13 +1,15 @@
 """SubmissionClient — the ONLY code that writes to admin.promisetracker.ng (PRD §8d, P12).
 
-Contract: docs/integrations/promisetracker-submissions.md. Each client carries ONE
-coordinator's backend-issued bearer token. The token is never logged, never put in an
-exception message, and never sent across a redirect (redirects are not followed).
+Contract: docs/integrations/promisetracker-submissions.md. An approved update is PUBLISHED
+live on promisetracker.ng (owner decision 2026-11-27; no Promise Tracker editor step) and can
+be unpublished again. Each client carries ONE coordinator's backend-issued bearer token. The
+token is never logged, never put in an exception message, and never sent across a redirect
+(redirects are not followed).
 
 Politeness as PRD §5.3: one request at a time, >= min_interval apart (``Pacer``, shareable
 across clients), identifying User-Agent, bounded retries with backoff, Retry-After honoured.
 A POST is retried only because it always carries an ``Idempotency-Key`` (the article id), so a
-retry can never create a second submission.
+retry can never publish twice. DELETE (unpublish) is idempotent by definition.
 """
 
 from __future__ import annotations
@@ -28,7 +30,9 @@ from promise_monitor.logging_setup import get_logger
 
 log = get_logger(__name__)
 
-RemoteState = Literal["pending_review", "published", "rejected", "withdrawn"]
+RemoteState = Literal["published", "unpublished"]
+UnpublishedBy = Literal["token", "editor"]
+Rating = Literal["kept", "broken", "stalled", "in_the_works", "compromised", "not_yet_rated"]
 
 
 class SubmissionError(RuntimeError):
@@ -51,6 +55,14 @@ class SubmissionUnavailableError(SubmissionError):
     """Retries exhausted (5xx, timeouts, connection errors, 429)."""
 
 
+class RatingMovedError(SubmissionError):
+    """409 ``rating_moved``: the promise's rating is no longer ``previous_status``."""
+
+    def __init__(self, current: str | None) -> None:
+        super().__init__("the promise's rating on Promise Tracker changed", status=409)
+        self.current = current
+
+
 # --------------------------------------------------------------------------- payloads
 
 
@@ -61,21 +73,28 @@ class _In(BaseModel):
 class TokenInfo(_In):
     token_id: str = Field(min_length=1, max_length=128)
     holder_name: str | None = None
+    email: str | None = Field(default=None, max_length=320)  # the Promise Tracker account's
     meter_ids: list[str]
     scopes: list[str] = Field(default_factory=list)
     expires_at: datetime | None = None
 
 
-class SubmissionReceipt(_In):
-    submission_id: str = Field(min_length=1, max_length=128)
-    state: RemoteState
+class PublishReceipt(_In):
+    update_id: str = Field(min_length=1, max_length=64)
+    state: RemoteState  # "unpublished" = this key's update was taken down; never republished
+    public_url: str | None = Field(default=None, max_length=500)
+    published_at: datetime | None = None
+    promise_status: Rating | None = None  # the promise's public rating after publishing
 
 
-class SubmissionStatus(_In):
-    submission_id: str
+class UpdateStatus(_In):
+    update_id: str = Field(min_length=1, max_length=64)
     state: RemoteState
-    update_id: str | None = Field(default=None, max_length=64)
-    reviewer_note: str | None = None
+    unpublished_by: UnpublishedBy | None = None
+    note: str | None = None
+    status: Rating | None = None  # the rating this update records (an editor may change it)
+    promise_status: Rating | None = None  # the promise's public rating now
+    edited_at: datetime | None = None  # last edit by a Promise Tracker editor, if any
 
 
 class SourceRef(BaseModel):
@@ -88,13 +107,21 @@ class SourceRef(BaseModel):
 
 
 class SubmissionPayload(BaseModel):
+    """What we publish. ``status`` is the rating the update records; it differs from
+    ``previous_status`` only when a coordinator re-rated the promise (scope ``updates:rate``).
+    The backend refuses (409 ``rating_moved``) if the live rating isn't ``previous_status``."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     meter_id: str
     promise_id: str
+    update_type: Literal["update"] = "update"
     headline: str
     body_markdown: str
     body_html: str
+    status: Rating
+    previous_status: Rating
+    rating_source_url: str | None = None
     sources: list[SourceRef]
     external_ref: str
     approved_at: str
@@ -168,17 +195,22 @@ class SubmissionClient:
     def whoami(self) -> TokenInfo:
         return _parse(TokenInfo, self._request("GET", "whoami"))
 
-    def create(self, payload: SubmissionPayload, *, idempotency_key: str) -> SubmissionReceipt:
+    def publish(self, payload: SubmissionPayload, *, idempotency_key: str) -> PublishReceipt:
+        """Publish an update live on the promise. Same key + same payload = same update."""
         data = self._request(
             "POST",
             "",
             json=payload.model_dump(mode="json"),
             headers={"Idempotency-Key": idempotency_key},
         )
-        return _parse(SubmissionReceipt, data)
+        return _parse(PublishReceipt, data)
 
-    def get(self, submission_id: str) -> SubmissionStatus:
-        return _parse(SubmissionStatus, self._request("GET", submission_id))
+    def get(self, update_id: str) -> UpdateStatus:
+        return _parse(UpdateStatus, self._request("GET", _segment(update_id)))
+
+    def unpublish(self, update_id: str) -> UpdateStatus:
+        """Take one of this token's updates down again (idempotent)."""
+        return _parse(UpdateStatus, self._request("DELETE", _segment(update_id)))
 
     # ------------------------------------------------------------------ plumbing
 
@@ -226,6 +258,13 @@ class SubmissionClient:
         self._pacer.sleep(delay)
 
 
+def _segment(update_id: str) -> str:
+    """An id we got from the backend, used as ONE path segment (no traversal, no query)."""
+    if not update_id or any(c in update_id for c in "/?#\\%") or update_id in (".", ".."):
+        raise SubmissionError("invalid update id")
+    return update_id
+
+
 def _unwrap(resp: httpx.Response) -> Any:
     status = resp.status_code
     try:
@@ -239,6 +278,18 @@ def _unwrap(resp: httpx.Response) -> Any:
         )
     if status == 403:
         raise ScopeDeniedError("this token doesn't cover the article's meter", status=403)
+    if status == 404:
+        raise SubmissionError(
+            "Promise Tracker doesn't know this update (or it isn't yours)", status=404
+        )
+    if status == 409:
+        data = env.data if env is not None and isinstance(env.data, dict) else {}
+        if data.get("code") == "rating_moved":
+            cur = data.get("current_status")
+            raise RatingMovedError(str(cur) if cur else None)
+        raise SubmissionError(
+            "Promise Tracker already holds a different version of this update", status=409
+        )
     if status == 422 and env is not None and isinstance(env.data, dict):
         errs = env.data.get("errors") or []
         detail = "; ".join(

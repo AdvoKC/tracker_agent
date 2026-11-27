@@ -11,7 +11,6 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from promise_monitor.dashboard.core import (
-    NotFoundError,
     current_user,
     db,
     get_ctx,
@@ -30,7 +29,6 @@ from promise_monitor.db.models import (
     NewsItem,
     PromiseSnapshot,
     Run,
-    Source,
     User,
 )
 
@@ -117,6 +115,15 @@ def overview(
         )
         or 0
     )
+    pending_evidence = (
+        s.scalar(
+            scoped(
+                select(func.count()).select_from(NewsItem).where(NewsItem.state == "pending"),
+                NewsItem.meter_id,
+            )
+        )
+        or 0
+    )
     events_week = dict(
         s.execute(
             scoped(
@@ -143,7 +150,7 @@ def overview(
         "approved": approved,
         "events_week": events_week,
         "news_week": news_week,
-        "shadow": not ctx.cfg(s).tunables.publish.enabled,
+        "pending_evidence": pending_evidence,
     }
     if user.role == "superadmin":
         runs = list(
@@ -291,70 +298,3 @@ def _visible_source_ids(s: Session, vis: set[uuid.UUID] | None) -> Any:
     if vis is not None:
         q = q.where(ArticleGroup.meter_id.in_(vis))
     return q
-
-
-@router.get("/sources", response_class=HTMLResponse)
-def sources(
-    request: Request, user: User = Depends(current_user), s: Session = Depends(db)
-) -> Response:
-    ctx = get_ctx(request)
-    vis = visible(s, user, ctx)
-    status_q = request.query_params.get("status", "")
-    q = (
-        select(Source)
-        .where(Source.source_id.in_(_visible_source_ids(s, vis)))
-        .order_by(Source.checked_at.desc())
-        .limit(300)
-    )
-    if status_q:
-        q = q.where(Source.fetch_status == status_q)
-    rows = list(s.scalars(q))
-    verdicts: dict[int, Counter[str]] = {}
-    for sid, verdict in s.execute(
-        select(ArticleGroupSource.source_id, ArticleGroupSource.verdict).where(
-            ArticleGroupSource.source_id.in_([r.source_id for r in rows])
-        )
-    ):
-        verdicts.setdefault(sid, Counter())[verdict] += 1
-    totals = Counter(r.fetch_status for r in rows)
-    return page(
-        request,
-        "sources.html",
-        user,
-        {
-            "nav": "sources",
-            "rows": rows,
-            "verdicts": verdicts,
-            "status_q": status_q,
-            "totals": totals,
-        },
-    )
-
-
-@router.get("/sources/{source_id}", response_class=HTMLResponse)
-def source_page(
-    source_id: int, request: Request, user: User = Depends(current_user), s: Session = Depends(db)
-) -> Response:
-    ctx = get_ctx(request)
-    vis = visible(s, user, ctx)
-    src = s.get(Source, source_id)
-    if src is None or source_id not in set(s.scalars(_visible_source_ids(s, vis))):
-        raise NotFoundError
-    rows = s.execute(
-        select(ArticleGroupSource, ArticleGroup)
-        .join(ArticleGroup, ArticleGroup.group_id == ArticleGroupSource.group_id)
-        .where(ArticleGroupSource.source_id == source_id)
-    ).all()
-    uses = [(ags, g) for ags, g in rows if vis is None or g.meter_id in vis]
-    return page(
-        request,
-        "source.html",
-        user,
-        {
-            "nav": "sources",
-            "src": src,
-            "uses": uses,
-            "titles": _titles(s, [g.promise_id for _a, g in uses]),
-            "meters": {m.id: m for m in s.scalars(select(Meter))},
-        },
-    )

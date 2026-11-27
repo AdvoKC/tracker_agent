@@ -14,8 +14,8 @@
 <a class="skip" href="#content">Skip to content</a>
 {% if user %}
 {% set groups = [
-  ('Work', [('overview','/overview','Overview'), ('review','/review','Review'), ('meters','/meters','Meters')]),
-  ('Activity', [('updates','/updates','Updates'), ('searches','/searches','Searches'), ('sources','/sources','Sources')]),
+  ('Work', [('overview','/overview','Overview'), ('evidence','/evidence','Evidence'), ('review','/review','Drafts'), ('meters','/meters','Meters')]),
+  ('Activity', [('updates','/updates','Updates'), ('searches','/searches','Searches')]),
 ] %}
 {% if user.role == 'superadmin' %}
 {% set groups = groups + [('Admin', [('runs','/admin/runs','Runs'), ('jobs','/admin/jobs','Jobs'), ('settings','/admin/settings','Settings'), ('users','/admin/users','Users'), ('llm','/admin/llm','LLM usage'), ('audit','/admin/audit','Audit log')])] %}
@@ -38,7 +38,7 @@
     </nav>
     <div class="side-foot">
       <a href="/account/password" class="nav-item{{ ' on' if nav == 'account' }}">{{ icon('key') }}<span>{{ user.name }}<small class="role">{{ user.role }}</small></span></a>
-      <a href="/account/promise-tracker" class="nav-item{{ ' on' if nav == 'pt_token' }}">{{ icon('external') }}<span>Promise Tracker token</span></a>
+      <a href="/account/promise-tracker" class="nav-item{{ ' on' if nav == 'pt_token' }}">{{ icon('external') }}<span>Promise Tracker API key</span></a>
       <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="nav-item as-link" type="submit">{{ icon('logout') }}<span>Sign out</span></button></form>
     </div>
   </aside>

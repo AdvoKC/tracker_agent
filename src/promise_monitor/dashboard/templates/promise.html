@@ -1,4 +1,4 @@
-{% extends "base.html" %}{% from "_macros.html" import badge, state, icon %}
+{% extends "base.html" %}{% from "_macros.html" import badge, state, icon, evidence_item %}
 {% block title %}Promise{% endblock %}
 {% block content %}
 <a class="crumb" href="/meters/{{ meter.id }}">{{ meter.name }}</a>
@@ -25,10 +25,15 @@
         <textarea id="urls" name="urls" class="urls" required placeholder="https://punchng.com/…"></textarea>
       </div>
     </div>
-    <div class="callout info compact">{{ icon('alert') }}<div class="small">The links are checked like any other source (fetched, dated, judged for relevance). If none can be verified, you get an evidence lead instead of a draft. The draft then goes to the review queue for approval as usual. If you pick a different rating, the article reports it as a rating change; update the rating on Promise Tracker too.</div></div>
+    <div class="callout info compact">{{ icon('alert') }}<div class="small">Claude reads the links to write the update. If none of them can be opened (dead link), nothing is drafted. The draft then goes to Drafts for your approval as usual. If you pick a different rating, the update reports it as a rating change, and publishing it on Promise Tracker changes the promise's rating (you confirm that separately; your token needs the rating scope).</div></div>
     <div class="actions"><button type="submit">{{ icon('check', 'i sm') }}Request the update</button><a href="#updates-requested" class="muted small">see requested updates</a></div>
   </form>
 </details>
+{% endif %}
+
+{% if pending %}
+<h2 class="section" id="evidence">Evidence to check <span class="count">{{ pending|length }}</span></h2>
+{% for n in pending %}{{ evidence_item(n, csrf, '/promises/' ~ pid ~ '#evidence') }}{% endfor %}
 {% endif %}
 
 {% if briefs %}
@@ -40,9 +45,9 @@
     <div class="brief-head">
       {{ badge(b.rating) }}
       {% if b.article %}<a class="pill st-{{ b.article.state }}" href="/review/articles/{{ b.article.article_id }}">draft: {{ b.article.state|replace('_',' ') }} →</a>
-      {% elif b.group and b.group.state == 'needs_sources' %}<a class="pill st-needs_sources" href="/review/leads/{{ b.group.group_id }}">sources not verified: lead →</a>
+      {% elif b.group and b.group.state == 'needs_sources' %}<a class="pill st-needs_sources" href="/review/leads/{{ b.group.group_id }}">dead link: not drafted →</a>
       {% elif b.job and b.job.state in ('queued','running') %}<span class="pill st-running">working</span>
-      {% elif b.job and b.job.state in ('failed','busy','lost') %}<span class="pill st-stale">waiting for the daily run</span>
+      {% elif b.job and b.job.state in ('failed','busy','lost') %}<span class="pill st-stale">not written: try again from Evidence</span>
       {% else %}<span class="pill st-queued">queued</span>{% endif %}
       <span class="muted small">{{ b.when }}{% if b.by %} · {{ b.by }}{% endif %}</span>
     </div>
@@ -65,7 +70,7 @@
   {% if p.source_text %}<h2>Source of the promise</h2><p class="small">{{ p.source_text }}</p>{% endif %}
 </section>
 </div>
-<h2 class="section">Detected changes</h2>
+<h2 class="section">Updates started</h2>
 <div class="scroll"><table><thead><tr><th>When</th><th>Change</th><th>Score</th><th>State</th></tr></thead><tbody>
 {% for e in events %}<tr><td class="small">{{ local(e.detected_at) }}</td><td>{{ e.change_type|replace('_',' ') }}{% if e.new_status %} <span class="muted small">{{ e.old_status or '' }} → {{ e.new_status }}</span>{% endif %}</td><td>{{ e.score }}</td><td>{{ state(e.state) }}</td></tr>
 {% else %}<tr><td colspan="4" class="muted">None yet.</td></tr>{% endfor %}</tbody></table></div>

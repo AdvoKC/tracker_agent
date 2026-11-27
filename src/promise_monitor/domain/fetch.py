@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from promise_monitor.config import VerifierConfig
+from promise_monitor.config import FetchConfig
 from promise_monitor.logging_setup import get_logger
 
 log = get_logger(__name__)
@@ -65,7 +65,7 @@ class FetchResult:
 class SafeFetcher:
     def __init__(
         self,
-        cfg: VerifierConfig,
+        cfg: FetchConfig,
         user_agent: str,
         *,
         transport: httpx.BaseTransport | None = None,

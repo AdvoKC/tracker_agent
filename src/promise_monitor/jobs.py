@@ -30,34 +30,24 @@ log = get_logger(__name__)
 KINDS: dict[str, tuple[str, Callable[[str], list[str]], type | None]] = {
     "run": ("Run the full pipeline now", lambda _t: ["run"], None),
     "news_scan_meter": (
-        "Re-scan news for this meter",
+        "Search news for this meter",
         lambda t: ["news-scan", "--meter", t],
         Meter,
     ),
     "monitor_meter": (
-        "Re-check this meter's promises",
+        "Refresh this meter's promises",
         lambda t: ["monitor", "--meter", t, "--no-full"],
         Meter,
     ),
-    "verify_group": (
-        "Re-verify sources",
-        lambda t: ["verify", "--group", t, "--refresh"],
-        ArticleGroup,
-    ),
     "redraft_article": ("Redraft this article", lambda t: ["redraft", "--article", t], Article),
-    "write_brief": (
-        "Write an update from a brief",
-        lambda t: ["write-brief", "--group", t],
-        ArticleGroup,
-    ),
-    "draft_group": (
-        "Draft the update for this lead",
-        lambda t: ["write", "--group", t],
+    "write_update": (
+        "Write the update",
+        lambda t: ["write-update", "--group", t],
         ArticleGroup,
     ),
 }
 # Kinds a coordinator may start, for a target on a meter they can currently see.
-COORDINATOR_KINDS = frozenset({"write_brief", "draft_group"})
+COORDINATOR_KINDS = frozenset({"write_update"})
 OUTPUT_TAIL = 8000
 
 Launcher = Callable[[list[str], Path], tuple[int, str]]

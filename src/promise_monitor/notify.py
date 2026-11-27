@@ -19,14 +19,15 @@ from sqlalchemy.orm import Session
 
 from promise_monitor import access
 from promise_monitor.config import NotifyConfig, Settings
-from promise_monitor.db.models import Article, Meter, Run
+from promise_monitor.db.models import Article, Meter, NewsItem, Run
 from promise_monitor.logging_setup import get_logger
 
 log = get_logger(__name__)
 
 HOW_TO_REVIEW = (
-    "Open each item, check it, then approve, edit or reject (leads: dismiss). "
-    "Nothing is published without approval."
+    "On the dashboard's Evidence page, accept the news that backs a promise (an update is "
+    "drafted for you) or reject it. Then read, edit and approve each draft. Nothing is sent "
+    "anywhere without your approval."
 )
 
 
@@ -45,14 +46,12 @@ class RunReport:
     urgent: list[str] = field(default_factory=list)
     stats: dict[str, object] = field(default_factory=dict)
     # coordinator-facing, by meter id
-    new_rows: dict[uuid.UUID, list[str]] = field(default_factory=dict)
+    evidence: dict[uuid.UUID, int] = field(default_factory=dict)  # new pending evidence
     stale: dict[uuid.UUID, list[str]] = field(default_factory=dict)
     submissions: dict[uuid.UUID, list[str]] = field(
         default_factory=dict
     )  # Promise Tracker decisions
-    published: list[uuid.UUID] = field(default_factory=list)
-    site_dir: str | None = None
-    review_sheet_url: str | None = None
+    review_sheet_url: str | None = None  # the dashboard URL linked from digests
 
     def note(self, warning: str) -> None:
         """Admin should know, but the run itself is fine (e.g. unassigned coordinators)."""
@@ -223,7 +222,7 @@ class Notifier:
         return self.result
 
     def coordinator_digests(self, report: RunReport) -> None:
-        meter_ids = set(report.new_rows) | set(report.stale) | set(report.submissions)
+        meter_ids = set(report.evidence) | set(report.stale) | set(report.submissions)
         if not meter_ids:
             return
         by_recipient: dict[str, list[Meter]] = {}
@@ -240,9 +239,14 @@ class Notifier:
                 by_recipient.setdefault(to, []).append(meter)
         day = report.started_at.date().isoformat()
         for to, meters in by_recipient.items():
-            lines = ["Promise Tracker Monitor: items waiting for your review.", ""]
+            lines = ["Promise Monitor: evidence and drafts waiting for you.", ""]
             for meter in sorted(meters, key=lambda m: (m.priority_rank, m.name)):
-                new, stale = report.new_rows.get(meter.id, []), report.stale.get(meter.id, [])
+                found, stale = report.evidence.get(meter.id, 0), report.stale.get(meter.id, [])
+                waiting = (
+                    self.s.query(NewsItem)
+                    .filter(NewsItem.meter_id == meter.id, NewsItem.state == "pending")
+                    .count()
+                )
                 open_count = (
                     self.s.query(Article)
                     .filter(
@@ -251,10 +255,13 @@ class Notifier:
                     )
                     .count()
                 )
-                lines.append(f"## {meter.name}  ({open_count} open)")
+                lines.append(
+                    f"## {meter.name}  ({waiting} evidence to check, {open_count} draft(s) open)"
+                )
                 if to == self.admin and meter.coordinator_email is None:
                     lines.append("   (no coordinator assigned: sent to the admin)")
-                lines += [f"   NEW    {x}" for x in new]
+                if found:
+                    lines.append(f"   NEW    {found} piece(s) of news evidence found today")
                 lines += [f"   STALE  {x}" for x in stale]
                 lines += [f"   SENT   {x}" for x in report.submissions.get(meter.id, [])]
                 lines.append("")
@@ -262,7 +269,7 @@ class Notifier:
                 lines.append(f"Review: {report.review_sheet_url}")
             lines.append(HOW_TO_REVIEW)
             total = sum(
-                len(report.new_rows.get(m.id, []))
+                report.evidence.get(m.id, 0)
                 + len(report.stale.get(m.id, []))
                 + len(report.submissions.get(m.id, []))
                 for m in meters

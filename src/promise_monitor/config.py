@@ -36,8 +36,6 @@ class Settings(BaseSettings):
     log_dir: Path = Path("logs")
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     config_dir: Path = DEFAULT_CONFIG_DIR
-    review_spreadsheet_id: str | None = None  # the coordinators' Google Sheet
-    google_service_account_file: Path | None = None  # JSON key; never commit it
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
     smtp_user: str | None = None
@@ -45,7 +43,7 @@ class Settings(BaseSettings):
     smtp_from: str | None = None
     dashboard_secret: str | None = None  # signs session cookies; set a long random value
     dashboard_https: bool = False  # true behind HTTPS (VPS): cookies become Secure-only
-    token_key: str | None = None  # Fernet key encrypting coordinators' Promise Tracker tokens
+    token_key: str | None = None  # Fernet key encrypting coordinators' Promise Tracker API keys
 
 
 class _Strict(BaseModel):
@@ -70,28 +68,6 @@ class MonitorConfig(_Strict):
     anomaly_min_changes: PositiveInt
 
 
-class BaseScores(_Strict):
-    status_change: int = Field(ge=0, le=100)
-    new_evidence: int = Field(ge=0, le=100)
-    new_promise: int = Field(ge=0, le=100)
-    news_update: int = Field(ge=0, le=100)
-
-
-class ClassifierConfig(_Strict):
-    news_threshold: int = Field(ge=0, le=100)
-    cosmetic_max_edit_ratio: float = Field(ge=0, le=1)
-    llm_review_max_edit_ratio: float = Field(ge=0, le=1)
-    llm_max_adjustment: int = Field(ge=0, le=50)
-    base_scores: BaseScores
-    bonus_final_status: int = Field(ge=0)
-    bonus_priority_meter: int = Field(ge=0)
-    priority_meter_max_rank: PositiveInt
-    bonus_high_priority_promise: int = Field(ge=0)
-    bonus_news_high_confidence: int = Field(ge=0)
-    # a new tracker update this close to a body we submitted is our own (PRD §8d)
-    own_submission_max_edit_ratio: float = Field(ge=0, le=1)
-
-
 class NewsConfig(_Strict):
     enabled: bool
     batch_size: PositiveInt
@@ -102,11 +78,8 @@ class NewsConfig(_Strict):
 
 
 class LLMModels(_Strict):
-    classifier: str
     news_scout: str
-    verifier: str
     writer: str
-    editor: str
     default: str
 
 
@@ -124,24 +97,22 @@ class Outlet(_Strict):
 
 
 class NewsSourcesConfig(_Strict):
-    outlets: tuple[Outlet, ...]
+    outlets: tuple[Outlet, ...]  # known outlets: named on evidence rows, accepted on any TLD
     official_suffixes: tuple[str, ...] = ()
+    nigerian_suffixes: tuple[str, ...] = ()  # any host under these is a Nigerian site
+    blocked: tuple[str, ...] = ()  # never accepted, even if known or *.ng
 
 
-class VerifierConfig(_Strict):
+class FetchConfig(_Strict):
+    """SafeFetcher limits + cache for reading accepted evidence pages (domain/fetch.py)."""
+
     timeout_seconds: PositiveFloat
     max_redirects: PositiveInt
     max_retries: int = Field(ge=0)
     per_host_interval_seconds: PositiveFloat
-    max_parallel_hosts: PositiveInt
-    relevance_min_confidence: float = Field(ge=0, le=1)
     cache_days: PositiveInt
-    search_retry_days: PositiveInt = 1  # re-search a blocked page that search missed
     max_bytes: PositiveInt
     min_text_chars: PositiveInt
-    max_context_sources: int = Field(ge=0)
-    max_groups_per_run: PositiveInt
-    date_tolerance_days: int = Field(ge=0)
 
 
 class ArticleConfig(_Strict):
@@ -170,14 +141,8 @@ def _check_article(cfg: ArticleConfig) -> ArticleConfig:
 
 
 class ReviewConfig(_Strict):
-    channel: Literal["dashboard", "sheets"]
-    dashboard_url: str
+    dashboard_url: str  # linked from digests
     stale_after_days: PositiveInt
-    coordinators_tab: str
-
-
-class PublishConfig(_Strict):
-    enabled: bool
 
 
 class SubmissionsConfig(_Strict):
@@ -199,13 +164,6 @@ class LogsConfig(_Strict):
     retention_days: PositiveInt
 
 
-class SiteConfig(_Strict):
-    out_dir: Path
-    title: str
-    organisation: str
-    promise_tracker_url: HttpUrl
-
-
 class NotifyConfig(_Strict):
     enabled: bool
     missed_run_hours: PositiveInt
@@ -215,16 +173,13 @@ class NotifyConfig(_Strict):
 class TunablesConfig(_Strict):
     api: ApiConfig
     monitor: MonitorConfig
-    classifier: ClassifierConfig
-    verifier: VerifierConfig
+    fetch: FetchConfig
     news: NewsConfig
     llm: LLMConfig
     article: ArticleConfig
     review: ReviewConfig
-    publish: PublishConfig
     submissions: SubmissionsConfig
     logs: LogsConfig
-    site: SiteConfig
     notify: NotifyConfig
     timezone_display: str
 

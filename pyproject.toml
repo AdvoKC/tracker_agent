@@ -1,14 +1,13 @@
 [project]
 name = "promise-monitor"
 version = "0.1.0"
-description = "AdvoKC Promise Tracker Monitor: detects promisetracker.ng changes and drafts neutral 100-word articles for coordinator review."
+description = "AdvoKC Promise Monitor: finds Nigerian news evidence on promises; coordinators accept it and the agent drafts neutral ≤100-word updates."
 readme = "AGENTS.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.13",
     "cryptography>=44",
     "fastapi>=0.115",
-    "gspread>=6.1",
     "httpx>=0.27",
     "itsdangerous>=2.2",
     "jinja2>=3.1",

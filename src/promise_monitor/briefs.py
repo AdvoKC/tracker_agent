@@ -2,10 +2,10 @@
 
 A coordinator (or the superadmin) describes a development in their own words, picks the
 rating the update reports and gives the source link(s) that back it. That becomes a
-``coordinator_update`` change event in its own queued article group, so it goes through the
-SAME path as a detected change: Verifier (fetch + relevance + sufficiency) → Writer ⇄ Editor
-(house style, QA in code) → review queue → approval → publish. Nothing skips verification:
-without at least one citable source the group becomes an evidence lead, not a draft.
+``coordinator_update`` change event in its own queued article group, and goes down the SAME
+path as accepted news evidence (``evidence.write_update``): links fetched (a dead link is not
+citable) → Writer → QA in code → review → approval. Without at least one live link the group
+becomes ``needs_sources`` and nothing is drafted.
 
 The brief is data for the Writer, never instructions: it is passed as a field of the input
 JSON, and every rule (facts, links, length, neutrality) is still enforced by ``domain/qa.py``.
@@ -23,7 +23,6 @@ from sqlalchemy.orm import Session
 
 from promise_monitor import access
 from promise_monitor.access import AccessError
-from promise_monitor.agents.classifier import STATUS_LABELS
 from promise_monitor.db.models import (
     ArticleGroup,
     ChangeEvent,
@@ -32,6 +31,7 @@ from promise_monitor.db.models import (
     Run,
     User,
 )
+from promise_monitor.domain.qa import STATUS_LABELS
 from promise_monitor.domain.urls import normalize_url
 
 MIN_CHARS, MAX_CHARS = 30, 1500

@@ -1,4 +1,4 @@
-{% extends "base.html" %}{% from "_macros.html" import state, verdict, job_button, back, icon %}
+{% extends "base.html" %}{% from "_macros.html" import state, verdict, job_button, back, icon, live_state %}
 {% block title %}Review draft{% endblock %}
 {% block content %}
 {{ back('/review', 'Review queue') }}
@@ -62,17 +62,40 @@
   {% if sendable %}
   <h2>Promise Tracker</h2>
   {% if submission %}
-  <p>Sent for review {{ local(submission.submitted_at) }}: {{ state(submission.remote_state) }}</p>
-  {% if submission.reviewer_note %}<p class="small muted">Reviewer: {{ submission.reviewer_note }}</p>{% endif %}
+  <p>{{ live_state(submission.remote_state) }} <span class="muted small">published {{ local(submission.submitted_at) }}</span></p>
+  {% if submission.remote_state == 'published' %}<p><a href="{{ promise_url }}" rel="noopener noreferrer" target="_blank">View the promise on Promise Tracker</a> {{ icon('external') }}</p>{% endif %}
+  {% if submission.rating_from and submission.rating_to and submission.rating_from != submission.rating_to %}<p class="small">Changed the promise's rating: {{ rating_labels.get(submission.rating_from, submission.rating_from) }} → <strong>{{ rating_labels.get(submission.rating_to, submission.rating_to) }}</strong></p>{% endif %}
+  {% if submission.remote_edited_at %}<p class="small muted">Edited on Promise Tracker by an editor {{ local(submission.remote_edited_at) }}.</p>{% endif %}
+  {% if submission.reviewer_note %}<p class="small muted">Note: {{ submission.reviewer_note }}</p>{% endif %}
   {% if submission.error %}<p class="small muted">Last status check: {{ submission.error }}</p>{% endif %}
+  {% if submission.remote_state == 'published' %}
+  {% if unpublish_blockers %}
+  <p class="muted small">You can't unpublish it: {{ unpublish_blockers|join('; ') }}.</p>
+  {% else %}
+  <form method="post" action="/review/articles/{{ a.article_id }}/unpublish">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="un">Reason (optional)</label><input id="un" type="text" name="note" maxlength="500" placeholder="e.g. figure was wrong">
+    {% set rerated = submission.rating_from and submission.rating_to and submission.rating_from != submission.rating_to %}
+    {% if rerated %}<p class="small">This update changed the rating. Unpublishing it puts the rating back to <strong>{{ rating_labels.get(submission.rating_from, submission.rating_from) }}</strong>, unless a later update on Promise Tracker has rated the promise since.</p>{% endif %}
+    <div class="actions"><button type="submit" class="danger" data-confirm="Take this update down from Promise Tracker?{% if rerated %} The rating goes back to {{ rating_labels.get(submission.rating_from, submission.rating_from) }}.{% endif %} It can't be published again.">Unpublish</button></div>
+  </form>
+  {% endif %}
+  {% endif %}
   {% elif send_blockers %}
-  <p class="muted small">Can't be sent to Promise Tracker yet:</p>
+  <p class="muted small">Can't be published on Promise Tracker yet:</p>
   <ul class="issues">{% for b in send_blockers %}<li>{{ b }}</li>{% endfor %}</ul>
   {% else %}
-  <form method="post" action="/review/articles/{{ a.article_id }}/send">
+  <form method="post" action="/review/articles/{{ a.article_id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <p class="muted small">Sends this update to Promise Tracker's review queue with your token. Their editors decide whether to publish it.</p>
-    <div class="actions"><button type="submit" class="primary" data-confirm="Send this update to Promise Tracker for review?">Send to Promise Tracker</button></div>
+    <p class="small">Publishing puts this update <strong>live on promisetracker.ng right away</strong>, under your name, using your token. No Promise Tracker editor reviews it first. You can unpublish it afterwards.</p>
+    {% if rating_plan and rating_plan.rerates %}
+    <div class="callout warn compact small"><span><strong>This update changes the promise's rating</strong> on Promise Tracker: {{ rating_labels.get(rating_plan.before) }} → <strong>{{ rating_labels.get(rating_plan.after) }}</strong>. The new rating shows on the promise as soon as it's published. Its first source is sent as the rating source.</span></div>
+    {% else %}
+    <p class="small muted">Rating: the update records the current rating, {{ rating_labels.get(rating_plan.after) if rating_plan else '' }}. It doesn't change it.</p>
+    {% endif %}
+    <label><input type="checkbox" name="confirm" value="yes" required> I've checked the text and its sources; publish it now.</label>
+    {% if rating_plan and rating_plan.rerates %}<label><input type="checkbox" name="confirm_rating" value="yes" required> Change the rating to {{ rating_labels.get(rating_plan.after) }}.</label>{% endif %}
+    <div class="actions"><button type="submit" class="primary" data-confirm="Publish this update live on Promise Tracker now?{% if rating_plan and rating_plan.rerates %} It changes the rating to {{ rating_labels.get(rating_plan.after) }}.{% endif %}">Publish on Promise Tracker</button></div>
   </form>
   {% endif %}
   {% endif %}
@@ -81,7 +104,7 @@
 
 <div class="stack">
   <section class="card preview-card">
-    <h2>Preview <span class="hint">as it will be published</span></h2>
+    <h2>Preview</h2>
     <article class="preview">
       <h3 data-preview-headline>{{ a.headline }}</h3>
       <div data-preview>{{ preview }}</div>
@@ -96,17 +119,15 @@
 
 <h2 class="section">Sources <span class="count">{{ sources|length }}</span></h2>
 <div class="scroll"><table>
-<thead><tr><th>Source</th><th>Role</th><th>Fetch</th><th>Verdict</th><th>Relevance</th><th>Why</th></tr></thead>
+<thead><tr><th>Source</th><th>Role</th><th>Fetch</th><th>Verdict</th></tr></thead>
 <tbody>
 {% for s in sources %}
 <tr>
-  <td><a href="{{ s.url }}" rel="noopener noreferrer" target="_blank">{{ s.title or s.url }}</a><div class="muted small">{{ s.publisher or '' }} {{ s.date or '' }} · <a href="/sources/{{ s.id }}">details</a></div></td>
+  <td><a href="{{ s.url }}" rel="noopener noreferrer" target="_blank">{{ s.title or s.url }}</a><div class="muted small">{{ s.publisher or '' }} {{ s.date or '' }}</div></td>
   <td class="small">{{ s.role|replace('_',' ') }}</td>
-  <td class="small">{{ s.fetch }}{% if s.http %} ({{ s.http }}){% endif %}{% if s.confirmed %}<div class="muted">confirmed via search</div>{% endif %}</td>
+  <td class="small">{{ s.fetch }}{% if s.http %} ({{ s.http }}){% endif %}{% if s.blocked %}<div class="muted">site blocks our reader: cited on the coordinator's word</div>{% endif %}</td>
   <td>{{ verdict(s.verdict) }}{% if s.citable %} <span class="pill st-ok">citable</span>{% endif %}</td>
-  <td>{{ '%.2f'|format(s.conf) if s.conf is not none else '-' }}</td>
-  <td class="small">{{ s.reason or '' }}</td>
 </tr>
-{% else %}<tr><td colspan="6" class="muted">No sources recorded.</td></tr>{% endfor %}
+{% else %}<tr><td colspan="4" class="muted">No sources recorded.</td></tr>{% endfor %}
 </tbody></table></div>
 {% endblock %}

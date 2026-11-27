@@ -8,7 +8,7 @@ from datetime import date
 import httpx
 import pytest
 
-from promise_monitor.config import VerifierConfig, load_app_config
+from promise_monitor.config import FetchConfig, load_app_config
 from promise_monitor.domain.extract import extract, extract_html, parse_iso_date
 from promise_monitor.domain.fetch import SafeFetcher, is_public_host
 from promise_monitor.llm.claude_cli import parse_cli_output
@@ -32,8 +32,8 @@ ARTICLE = (
 
 
 @pytest.fixture
-def vcfg() -> VerifierConfig:
-    return load_app_config(REPO_ROOT / "config").tunables.verifier
+def vcfg() -> FetchConfig:
+    return load_app_config(REPO_ROOT / "config").tunables.fetch
 
 
 # ----------------------------------------------------------------------------- extract
@@ -105,7 +105,7 @@ def resolver(host: str) -> list[str]:
 
 
 def make(
-    vcfg: VerifierConfig, handler: Callable[[httpx.Request], httpx.Response], sleeps: list[float]
+    vcfg: FetchConfig, handler: Callable[[httpx.Request], httpx.Response], sleeps: list[float]
 ) -> SafeFetcher:
     return SafeFetcher(
         vcfg,
@@ -121,7 +121,7 @@ def html(body: bytes = ARTICLE, code: int = 200) -> httpx.Response:
     return httpx.Response(code, content=body, headers={"content-type": "text/html; charset=utf-8"})
 
 
-def test_fetch_ok(vcfg: VerifierConfig) -> None:
+def test_fetch_ok(vcfg: FetchConfig) -> None:
     res = make(vcfg, lambda r: html(), []).fetch("https://news.example/a")
     assert res.status == "ok" and res.http_status == 200 and res.body.startswith(b"<html>")
 
@@ -129,13 +129,13 @@ def test_fetch_ok(vcfg: VerifierConfig) -> None:
 @pytest.mark.parametrize(
     ("code", "status"), [(404, "broken"), (410, "broken"), (403, "blocked"), (401, "blocked")]
 )
-def test_fetch_status_mapping(vcfg: VerifierConfig, code: int, status: str) -> None:
+def test_fetch_status_mapping(vcfg: FetchConfig, code: int, status: str) -> None:
     assert (
         make(vcfg, lambda r: html(b"x", code), []).fetch("https://news.example/a").status == status
     )
 
 
-def test_redirect_to_private_address_is_unsafe(vcfg: VerifierConfig) -> None:
+def test_redirect_to_private_address_is_unsafe(vcfg: FetchConfig) -> None:
     def handler(r: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"location": "http://internal.example/admin"})
 
@@ -143,7 +143,7 @@ def test_redirect_to_private_address_is_unsafe(vcfg: VerifierConfig) -> None:
     assert res.status == "unsafe"
 
 
-def test_redirect_followed_when_public(vcfg: VerifierConfig) -> None:
+def test_redirect_followed_when_public(vcfg: FetchConfig) -> None:
     def handler(r: httpx.Request) -> httpx.Response:
         if r.url.host == "news.example":
             return httpx.Response(301, headers={"location": "https://cdn.example/a"})
@@ -153,35 +153,35 @@ def test_redirect_followed_when_public(vcfg: VerifierConfig) -> None:
     assert res.status == "ok" and res.final_url == "https://cdn.example/a"
 
 
-def test_too_many_redirects(vcfg: VerifierConfig) -> None:
+def test_too_many_redirects(vcfg: FetchConfig) -> None:
     def handler(r: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"location": "https://news.example/loop"})
 
     assert make(vcfg, handler, []).fetch("https://news.example/a").status == "broken"
 
 
-def test_localhost_and_non_http_rejected(vcfg: VerifierConfig) -> None:
+def test_localhost_and_non_http_rejected(vcfg: FetchConfig) -> None:
     f = make(vcfg, lambda r: html(), [])
     assert f.fetch("https://evil.example/x").status == "unsafe"
     assert f.fetch("file:///etc/passwd").status == "unsafe"
     assert is_public_host("evil.example", resolver) is False
 
 
-def test_unsupported_type_and_byte_cap(vcfg: VerifierConfig) -> None:
+def test_unsupported_type_and_byte_cap(vcfg: FetchConfig) -> None:
     img = httpx.Response(200, content=b"x", headers={"content-type": "image/png"})
     assert make(vcfg, lambda r: img, []).fetch("https://news.example/i").status == "unsupported"
     big = html(b"a" * (vcfg.max_bytes * 2))
     assert len(make(vcfg, lambda r: big, []).fetch("https://news.example/b").body) <= vcfg.max_bytes
 
 
-def test_retry_on_5xx_then_ok(vcfg: VerifierConfig) -> None:
+def test_retry_on_5xx_then_ok(vcfg: FetchConfig) -> None:
     calls = iter([html(b"", 503), html()])
     sleeps: list[float] = []
     res = make(vcfg, lambda r: next(calls), sleeps).fetch("https://news.example/a")
     assert res.status == "ok" and 2.0 in sleeps
 
 
-def test_per_host_throttle(vcfg: VerifierConfig) -> None:
+def test_per_host_throttle(vcfg: FetchConfig) -> None:
     sleeps: list[float] = []
     f = make(vcfg, lambda r: html(), sleeps)
     f.fetch("https://news.example/a")

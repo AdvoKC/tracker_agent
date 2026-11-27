@@ -424,7 +424,7 @@ def promise_page(
         g = groups.get(e.article_group_id) if e.article_group_id else None
         job = s.scalars(
             select(Job)
-            .where(Job.kind == "write_brief", Job.target == str(e.article_group_id))
+            .where(Job.kind == "write_update", Job.target == str(e.article_group_id))
             .order_by(Job.created_at.desc())
             .limit(1)
         ).first()
@@ -457,6 +457,7 @@ def promise_page(
             "history": history,
             "events": events,
             "news": news,
+            "pending": [n for n in news if n.state == "pending"],
             "articles": articles,
             "groups": groups,
             "briefs": briefs,
@@ -479,7 +480,7 @@ def promise_page(
 async def write_update(
     promise_id: str, request: Request, user: User = Depends(current_user), s: Session = Depends(db)
 ) -> Response:
-    """Coordinator brief → verified sources → house-style draft in the review queue."""
+    """Coordinator brief → links read → house-style draft in the review queue."""
     ctx = get_ctx(request)
     data = await form(request)
     pid = to_uuid(promise_id)
@@ -506,7 +507,7 @@ async def write_update(
     try:
         jobs.start_job(
             ctx.factory,
-            kind="write_brief",
+            kind="write_update",
             target=str(brief.group_id),
             actor=user,
             now=ctx.clock(),
@@ -516,13 +517,13 @@ async def write_update(
         flash(
             request,
             "ok",
-            "Update requested. Its sources are being checked, then Claude drafts it in house "
-            "style; it appears below and in the review queue in a few minutes.",
+            "Update requested. Claude reads the links and drafts it in house style; it "
+            "appears below and in Drafts in a minute or two.",
         )
     except AccessError as exc:
         flash(
             request,
             "err",
-            f"Saved, but drafting could not start now ({exc}); the next daily run will draft it.",
+            f"Saved, but drafting could not start now ({exc}); try again from Evidence.",
         )
     return RedirectResponse(back + "#updates-requested", status_code=303)

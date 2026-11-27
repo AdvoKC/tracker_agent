@@ -1,10 +1,12 @@
-"""P12 (PRD §8d): a user's Promise Tracker token, and "Send to Promise Tracker" on approved
-articles. All rules live in ``promise_monitor.submissions``; these routes only add the
-dashboard's usual guards (signed in, CSRF, 404 for meters the user can't see)."""
+"""P12 (PRD §8d): a user's Promise Tracker API key, and "Publish on Promise Tracker" /
+"Unpublish" on approved articles (live publishing, owner decision 2026-11-27).
+All rules live in ``promise_monitor.submissions``; these routes only add the dashboard's
+usual guards (signed in, CSRF, 404 for meters the user can't see)."""
 
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -26,6 +28,7 @@ from promise_monitor.dashboard.core import (
     visible_meter,
 )
 from promise_monitor.db.models import Article, Meter, PtSubmission, User
+from promise_monitor.domain.qa import STATUS_LABELS
 
 router = APIRouter()
 TOKEN_PAGE = "/account/promise-tracker"  # noqa: S105 (a URL path)
@@ -71,7 +74,6 @@ def token_page(
             "headlines": headlines,
             "key_set": ctx.token_box is not None,
             "enabled": cfg.tunables.submissions.enabled,
-            "shadow": not cfg.tunables.publish.enabled,
         },
     )
 
@@ -95,10 +97,10 @@ async def token_action(
                 client_for=ctx.submission_client,
                 now=ctx.clock(),
             )
-            flash(request, "ok", f"Token saved (ends …{tok.last4}). It won't be shown again.")
+            flash(request, "ok", f"API key saved (ends …{tok.last4}). It won't be shown again.")
         elif action == "remove":
             removed = submissions.remove_token(s, me, ctx.clock())
-            flash(request, "ok", "Token removed." if removed else "No token to remove.")
+            flash(request, "ok", "API key removed." if removed else "No API key to remove.")
         else:
             raise AccessError("unknown action")
         s.commit()
@@ -108,19 +110,28 @@ async def token_action(
     return RedirectResponse(TOKEN_PAGE, status_code=303)
 
 
-@router.post("/review/articles/{article_id}/send")
-async def send_article(
-    article_id: str, request: Request, user: User = Depends(current_user), s: Session = Depends(db)
-) -> Response:
-    ctx = get_ctx(request)
-    await form(request)
+def _article(s: Session, user: User, ctx: Any, article_id: str) -> Article:
     art = s.get(Article, to_uuid(article_id))
     if art is None:
         raise NotFoundError
     visible_meter(s, user, ctx, art.meter_id)  # other meters: 404, as everywhere
+    return art
+
+
+@router.post("/review/articles/{article_id}/publish")
+async def publish_article(
+    article_id: str, request: Request, user: User = Depends(current_user), s: Session = Depends(db)
+) -> Response:
+    """Publish an approved update LIVE on promisetracker.ng (coordinator's own token)."""
+    ctx = get_ctx(request)
+    data = await form(request)
+    art = _article(s, user, ctx, article_id)
     assert ctx.submission_client is not None
+    if field_str(data, "confirm") != "yes":
+        flash(request, "err", "Tick the box to confirm this update goes live on Promise Tracker.")
+        return RedirectResponse(f"/review/articles/{art.article_id}", status_code=303)
     try:
-        sub = submissions.send(
+        submissions.publish(
             s,
             art,
             actor=user,
@@ -128,13 +139,42 @@ async def send_article(
             box=ctx.token_box,
             client_for=ctx.submission_client,
             now=ctx.clock(),
+            rating_confirmed=field_str(data, "confirm_rating") == "yes",
         )
-        flash(
-            request,
-            "ok",
-            f"Sent to Promise Tracker for review ({sub.remote_state.replace('_', ' ')}).",
-        )
+        flash(request, "ok", "Published: the update is now live on Promise Tracker.")
     except AccessError as exc:
         flash(request, "err", str(exc))
     s.commit()  # keeps the audit row of a refusal or failure too
+    return RedirectResponse(f"/review/articles/{art.article_id}", status_code=303)
+
+
+@router.post("/review/articles/{article_id}/unpublish")
+async def unpublish_article(
+    article_id: str, request: Request, user: User = Depends(current_user), s: Session = Depends(db)
+) -> Response:
+    """Take a live update down again (same coordinator rules as publishing)."""
+    ctx = get_ctx(request)
+    data = await form(request)
+    art = _article(s, user, ctx, article_id)
+    assert ctx.submission_client is not None
+    try:
+        st = submissions.unpublish(
+            s,
+            art,
+            actor=user,
+            cfg=ctx.cfg(s),
+            box=ctx.token_box,
+            client_for=ctx.submission_client,
+            now=ctx.clock(),
+            note=field_str(data, "note"),
+        )
+        rating = (
+            f" The promise is now rated {STATUS_LABELS.get(st.promise_status, st.promise_status)}."
+            if st.promise_status
+            else ""
+        )
+        flash(request, "ok", f"Unpublished: the update is no longer on Promise Tracker.{rating}")
+    except AccessError as exc:
+        flash(request, "err", str(exc))
+    s.commit()
     return RedirectResponse(f"/review/articles/{art.article_id}", status_code=303)

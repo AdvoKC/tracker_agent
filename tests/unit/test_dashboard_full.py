@@ -32,19 +32,10 @@ from promise_monitor.db.models import (
     Run,
 )
 from tests.conftest import REPO_ROOT
-from tests.fakes import FakeLLM
+from tests.seed import EVIDENCE, add_pending, baseline, written
+from tests.seed import superadmin as seed_root
 from tests.unit.test_access import PW, meter
-from tests.unit.test_monitor import METER_ID, T0, FakeSite
-from tests.unit.test_review_queue import good_body
-from tests.unit.test_verifier import (
-    EVIDENCE,
-    FakeFetcher,
-    ok,
-    queue_status_and_evidence,
-    relevant,
-    verifier,
-)
-from tests.unit.test_writer import GOOD_EDITOR, draft, drafter
+from tests.unit.test_monitor import METER_ID, T0
 
 NOW = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
 
@@ -91,15 +82,10 @@ def _president(s: Session) -> None:
 def world(factory: sessionmaker[Session], cfg: AppConfig) -> dict[str, Any]:
     with factory() as s:
         _president(s)
-        gid = queue_status_and_evidence(s, FakeSite(), cfg)
-        verifier(s, FakeFetcher({EVIDENCE: ok(EVIDENCE)}), FakeLLM(relevant("S1")), cfg).run()
+        pid = baseline(s, cfg)
+        art = written(s, cfg, pid, seed_root(s))
+        pending = add_pending(s, pid, url="https://dailypost.ng/fg-awards-port-contract")
         s.commit()
-        body = good_body(s)
-        drafter(
-            s, FakeLLM(draft("House CAMA bill passes second reading", body), GOOD_EDITOR), cfg
-        ).run()
-        s.commit()
-        art = s.scalars(select(Article)).one()
         # an evidence lead on another promise
         run = s.scalars(select(Run)).first()
         assert run is not None
@@ -201,7 +187,8 @@ def world(factory: sessionmaker[Session], cfg: AppConfig) -> dict[str, Any]:
             "bayo": bayo.user_id,
             "promise": art.promise_id,
             "run": run.run_id,
-            "gid": gid,
+            "gid": art.article_group_id,
+            "pending": pending.id,
         }
 
 
@@ -255,10 +242,10 @@ def login(c: TestClient, email: str) -> None:
 
 def test_every_page_renders_for_superadmin(client: TestClient, world: dict[str, Any]) -> None:
     login(client, "admin@x.ng")
-    src = re.search(r'href="/sources/(\d+)"', client.get("/sources").text)
-    assert src
     pages = [
         "/overview",
+        "/evidence",
+        f"/evidence?meter={METER_ID}",
         "/review",
         "/review?state=approved",
         "/meters",
@@ -270,8 +257,6 @@ def test_every_page_renders_for_superadmin(client: TestClient, world: dict[str, 
         "/updates?type=status_change",
         "/searches",
         "/searches?state=accepted",
-        "/sources",
-        f"/sources/{src.group(1)}",
         "/admin/users",
         f"/admin/users/{world['amina']}",
         "/admin/settings",
@@ -293,10 +278,8 @@ def test_every_page_renders_for_superadmin(client: TestClient, world: dict[str, 
         assert client.get(f"/static/{asset}").status_code == 200, asset
     assert "Tinubu ports Apapa" in client.get("/searches").text  # the query that was run
     assert "Road project begins" in client.get("/searches").text
-    assert (
-        EVIDENCE in client.get(f"/review/articles/{world['article']}").text
-    )  # sources with verdicts
-    assert "shadow mode" in client.get("/overview").text
+    assert EVIDENCE in client.get(f"/review/articles/{world['article']}").text
+    assert "dailypost.ng/fg-awards-port-contract" in client.get("/evidence").text
 
 
 def test_coordinator_isolation_across_pages(client: TestClient, world: dict[str, Any]) -> None:
@@ -306,6 +289,7 @@ def test_coordinator_isolation_across_pages(client: TestClient, world: dict[str,
         f"/review/leads/{world['lead']}",
         f"/promises/{world['promise']}",
         f"/meters/{METER_ID}",
+        f"/evidence?meter={METER_ID}",
         "/admin/settings",
         "/admin/jobs",
     ):
@@ -350,7 +334,7 @@ def test_review_edit_approve_flow(
             "csrf": csrf(client, path),
         },
     )
-    assert "Approved" in r.text and "Shadow mode" in r.text
+    assert "Approved" in r.text
     with factory() as s:
         art = s.get(Article, world["article"])
         assert art is not None and art.state == "approved" and art.approved_by == "amina@x.ng"
@@ -455,8 +439,8 @@ def test_settings_overrides(
     r = client.post(
         "/admin/settings",
         data={
-            "key": "publish.enabled",
-            "value": "true",
+            "key": "news.enabled",
+            "value": "false",
             "action": "save",
             "csrf": csrf(client, "/admin/settings"),
         },
@@ -483,7 +467,7 @@ def test_settings_overrides(
     assert "can&#39;t be changed" in r.text or "can't be changed" in r.text
     with factory() as s:
         eff = settings_store.effective_config(s, cfg)
-        assert eff.tunables.news.max_calls_per_run == 3 and eff.tunables.publish.enabled is True
+        assert eff.tunables.news.max_calls_per_run == 3 and eff.tunables.news.enabled is False
         assert eff.tunables.news.batch_size == cfg.tunables.news.batch_size
     client.post(
         "/admin/settings",
@@ -554,3 +538,68 @@ def test_open_redirect_is_blocked(client: TestClient, world: dict[str, Any]) -> 
         follow_redirects=False,
     )
     assert r.headers["location"] == mp
+
+
+# ----------------------------------------------------------------------------- evidence page
+
+
+def test_accept_on_evidence_page_starts_the_write_job(
+    client: TestClient, factory: sessionmaker[Session], launcher: Launcher, world: dict[str, Any]
+) -> None:
+    login(client, "amina@x.ng")  # President coordinator
+    r = client.post(
+        f"/evidence/{world['pending']}",
+        data={"action": "accept", "back": "/evidence", "csrf": csrf(client, "/evidence")},
+    )
+    assert "Accepted" in r.text
+    with factory() as s:
+        item = s.get(NewsItem, world["pending"])
+        assert item is not None and item.state == "accepted"
+        ev = s.scalars(select(ChangeEvent).where(ChangeEvent.news_item_id == item.id)).one()
+        job = s.scalars(select(Job).where(Job.kind == "write_update")).one()
+        assert job.target == str(ev.article_group_id)
+    assert launcher.calls[-1] == ["write-update", "--group", str(ev.article_group_id)]
+    # already decided: a second click is refused, nothing new is started
+    r = client.post(
+        f"/evidence/{world['pending']}",
+        data={"action": "accept", "csrf": csrf(client, "/evidence")},
+    )
+    assert "already accepted" in r.text
+    assert len(launcher.calls) == 1
+
+
+def test_reject_on_evidence_page(
+    client: TestClient, factory: sessionmaker[Session], launcher: Launcher, world: dict[str, Any]
+) -> None:
+    login(client, "amina@x.ng")
+    back = f"/promises/{world['promise']}#evidence"
+    assert "dailypost.ng/fg-awards-port-contract" in client.get(back).text
+    r = client.post(
+        f"/evidence/{world['pending']}",
+        data={
+            "action": "reject",
+            "note": "not about this promise",
+            "back": back,
+            "csrf": csrf(client, "/evidence"),
+        },
+    )
+    assert "Rejected" in r.text
+    with factory() as s:
+        item = s.get(NewsItem, world["pending"])
+        assert item is not None and (item.state, item.reject_reason) == ("rejected", "coordinator")
+    assert launcher.calls == []
+
+
+def test_other_meters_coordinator_cannot_decide(
+    client: TestClient, factory: sessionmaker[Session], world: dict[str, Any]
+) -> None:
+    login(client, "bayo@x.ng")  # Kano only
+    assert "fg-awards-port-contract" not in client.get("/evidence").text
+    r = client.post(
+        f"/evidence/{world['pending']}",
+        data={"action": "accept", "csrf": csrf(client, "/evidence")},
+    )
+    assert r.status_code == 404
+    with factory() as s:
+        item = s.get(NewsItem, world["pending"])
+        assert item is not None and item.state == "pending"

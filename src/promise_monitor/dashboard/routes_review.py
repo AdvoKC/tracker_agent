@@ -9,9 +9,8 @@ from markupsafe import Markup
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from promise_monitor import jobs, review, submissions
+from promise_monitor import review, submissions
 from promise_monitor.access import AccessError
-from promise_monitor.agents.publisher import render_markdown
 from promise_monitor.dashboard.core import (
     NotFoundError,
     current_user,
@@ -36,7 +35,8 @@ from promise_monitor.db.models import (
     Source,
     User,
 )
-from promise_monitor.domain.qa import word_count
+from promise_monitor.domain.markdown import render_markdown
+from promise_monitor.domain.qa import STATUS_LABELS, word_count
 
 router = APIRouter()
 
@@ -120,13 +120,7 @@ def _sources(s: Session, group_id: uuid.UUID) -> list[dict[str, Any]]:
             "role": ags.role,
             "verdict": ags.verdict,
             "citable": ags.citable,
-            "conf": ags.relevance_confidence,
-            "reason": ags.reason,
-            "confirmed": src.search_confirmed,
-            "blocked": src.fetch_status in review.BLOCKED_FETCH,
-            "confirmable": review.confirmable(ags, src),
-            "confirmed_at": ags.confirmed_at,
-            "confirmed_title": ags.confirmed_title,
+            "blocked": src.fetch_status in ("blocked", "paywalled"),
         }
         for ags, src in rows
     ]
@@ -169,6 +163,16 @@ def article_page(
             "limits": ctx.base_cfg.tunables.article,
             "sendable": sendable,
             "submission": submissions.submission_for(s, art.article_id),
+            "promise_url": ctx.base_cfg.tunables.api.public_promise_url.format(
+                promise_id=art.promise_id
+            ),
+            "unpublish_blockers": (
+                submissions.unpublish_blockers(s, art, user, ctx.cfg(s), ctx.clock())
+                if sendable
+                else []
+            ),
+            "rating_plan": submissions.rating_plan(s, art) if sendable else None,
+            "rating_labels": STATUS_LABELS,
             "send_blockers": (
                 submissions.blockers(s, art, user, ctx.cfg(s), ctx.clock(), box=ctx.token_box)
                 if sendable
@@ -218,14 +222,7 @@ async def article_action(
         if action == "approve":
             rep = review.approve(s, art, actor=user, cfg=cfg, now=ctx.clock(), note=note)
             if rep.passed:
-                flash(
-                    request,
-                    "ok",
-                    "Approved."
-                    + (
-                        "" if cfg.tunables.publish.enabled else " Shadow mode: held, not published."
-                    ),
-                )
+                flash(request, "ok", "Approved.")
             else:
                 flash(
                     request,
@@ -264,10 +261,6 @@ def lead_page(
         )
     )
     sources = _sources(s, group.group_id)
-    headline = {n.url: n.headline for n in news}
-    for src in sources:  # prefill the confirm form with the best headline we have
-        slug = src["url"].rstrip("/").rsplit("/", 1)[-1].replace("-", " ")
-        src["hint"] = src["title"] or headline.get(src["url"]) or slug.capitalize()
     article = s.scalars(
         select(Article)
         .where(Article.article_group_id == group.group_id)
@@ -302,8 +295,6 @@ async def lead_action(
         raise NotFoundError
     visible_meter(s, user, ctx, group.meter_id)
     back = f"/review/leads/{group.group_id}"
-    if field_str(data, "action") == "confirm":
-        return _confirm(request, ctx, s, user, group, data, back)
     try:
         review.dismiss_lead(s, group, actor=user, now=ctx.clock(), note=field_str(data, "note"))
         s.commit()
@@ -311,59 +302,4 @@ async def lead_action(
     except AccessError as exc:
         s.rollback()
         flash(request, "err", str(exc))
-    return RedirectResponse(back, status_code=303)
-
-
-def _confirm(
-    request: Request,
-    ctx: Any,
-    s: Session,
-    user: User,
-    group: ArticleGroup,
-    data: Any,
-    back: str,
-) -> Response:
-    if field_str(data, "checked") != "yes":
-        flash(request, "err", "Tick the box to say you opened the page and checked it.")
-        return RedirectResponse(back, status_code=303)
-    try:
-        sid = int(field_str(data, "source_id"))
-    except ValueError:
-        flash(request, "err", "Unknown source.")
-        return RedirectResponse(back, status_code=303)
-    try:
-        ready = review.confirm_source(
-            s, group, sid, actor=user, now=ctx.clock(), title=field_str(data, "title")
-        )
-        s.commit()
-    except AccessError as exc:
-        s.rollback()
-        flash(request, "err", str(exc))
-        return RedirectResponse(back, status_code=303)
-    if not ready:
-        flash(request, "ok", "Source confirmed. This lead still needs another source to draft.")
-        return RedirectResponse(back, status_code=303)
-    try:
-        jobs.start_job(
-            ctx.factory,
-            kind="draft_group",
-            target=str(group.group_id),
-            actor=user,
-            now=ctx.clock(),
-            launcher=ctx.launcher,
-            wait=ctx.jobs_wait,
-        )
-        flash(
-            request,
-            "ok",
-            "Source confirmed. Claude is drafting the update; it appears here and in the "
-            "review queue in a few minutes, ready for you to approve.",
-        )
-    except AccessError as exc:
-        flash(
-            request,
-            "err",
-            f"Source confirmed, but drafting could not start now ({exc}); "
-            "the next daily run will draft it.",
-        )
     return RedirectResponse(back, status_code=303)

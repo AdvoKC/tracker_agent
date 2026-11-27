@@ -1,7 +1,7 @@
-"""Coordinator briefs ("Write an update"): validation, access, verification and drafting.
+"""Coordinator briefs ("Write an update"): validation, access, writing.
 
-A brief must take the same road as a detected change: its links are verified like any source,
-the Writer gets it as data, QA still applies, and the draft lands in the review queue.
+A brief takes the same road as accepted evidence: its links are read (a dead link is not
+citable), the Writer gets it as data, QA still applies, and the draft lands in review.
 """
 
 from __future__ import annotations
@@ -14,20 +14,20 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from promise_monitor import jobs
+from promise_monitor import evidence, jobs
 from promise_monitor.access import AccessError
-from promise_monitor.briefs import create_brief, parse_urls
+from promise_monitor.briefs import create_brief, current_status, parse_urls
 from promise_monitor.config import AppConfig
 from promise_monitor.db.models import Article, ArticleGroup, ChangeEvent, Job, User
+from promise_monitor.domain.qa import STATUS_LABELS
 from tests.fakes import FakeLLM
+from tests.seed import FakeFetcher, draft, ok
 from tests.unit.test_dashboard_full import NOW, Launcher, csrf, login
 from tests.unit.test_dashboard_full import cfg as cfg  # pytest fixtures
 from tests.unit.test_dashboard_full import client as client
 from tests.unit.test_dashboard_full import factory as factory
 from tests.unit.test_dashboard_full import launcher as launcher
 from tests.unit.test_dashboard_full import world as world
-from tests.unit.test_verifier import FakeFetcher, ok, relevant, verifier
-from tests.unit.test_writer import GOOD_EDITOR, draft, drafter
 
 BRIEF_URL = "https://punchng.com/fg-suspends-cama-review"
 DESC = "The Federal Government has suspended the review of the Companies and Allied Matters Act."
@@ -70,7 +70,8 @@ def test_brief_validation_and_access(factory: sessionmaker[Session], world: dict
         s.commit()
         ev = s.get(ChangeEvent, b.event_id)
         assert ev is not None and ev.change_type == "coordinator_update"
-        assert (ev.old_status, ev.new_status, ev.state) == ("kept", "broken", "queued")
+        before = current_status(s, pid)
+        assert (ev.old_status, ev.new_status, ev.state) == (before, "broken", "queued")
         assert ev.brief == DESC and ev.brief_urls == [BRIEF_URL]
         # One brief at a time per promise while it is being processed.
         with pytest.raises(AccessError, match="already being written"):
@@ -80,22 +81,15 @@ def test_brief_validation_and_access(factory: sessionmaker[Session], world: dict
 # ----------------------------------------------------------------------------- pipeline
 
 
-def test_brief_is_verified_then_drafted_as_a_rating_change(
+def test_brief_is_drafted_as_a_rating_change(
     factory: sessionmaker[Session], world: dict[str, Any], cfg: AppConfig
 ) -> None:
     pid = world["promise"]
     with factory() as s:
+        before = current_status(s, pid)
         b = _brief(s, "amina@x.ng", pid)
         s.commit()
         fetcher = FakeFetcher({BRIEF_URL: ok(BRIEF_URL)})
-        judge = FakeLLM(relevant("S1"))
-        verifier(s, fetcher, judge, cfg).run(only=b.group_id)
-        s.commit()
-        group = s.get(ArticleGroup, b.group_id)
-        assert group is not None and group.state == "verified"
-        assert BRIEF_URL in fetcher.calls
-        assert "coordinator's update (rating: Broken)" in judge.requests[0].user
-
         body = (
             "The Federal Government has suspended the review of the Companies and Allied "
             "Matters Act, according to [a report by Punch](" + BRIEF_URL + "). The report "
@@ -106,16 +100,18 @@ def test_brief_is_verified_then_drafted_as_a_rating_change(
             f"[This promise](https://promisetracker.ng/blog/{pid}) "
             "is now rated, \u2018BROKEN.\u2019"
         )
-        writer = FakeLLM(draft("FG Suspends CAMA Review", body), GOOD_EDITOR)
-        art = drafter(s, writer, cfg).draft(group)
+        writer = FakeLLM(draft("FG Suspends CAMA Review", body))
+        out = evidence.write_update(s, b.group_id, fetcher=fetcher, llm=writer, cfg=cfg, now=NOW)
         s.commit()
+        assert BRIEF_URL in fetcher.calls
+        art = out.article
+        assert art is not None
         wi = art.writer_input
         assert wi["promise"]["current_status"] == "Broken"
-        types = [c["type"] for c in wi["changes"]]
-        assert types == ["status_change", "coordinator_update"]
+        assert [c["type"] for c in wi["changes"]] == ["status_change", "coordinator_update"]
         assert wi["changes"][0] == {
             "type": "status_change",
-            "old_status": "Kept",
+            "old_status": STATUS_LABELS[before],
             "new_status": "Broken",
         }
         assert wi["changes"][1]["description"] == DESC
@@ -124,14 +120,17 @@ def test_brief_is_verified_then_drafted_as_a_rating_change(
         assert DESC not in writer.requests[0].system
 
 
-def test_unverifiable_brief_becomes_a_lead_not_a_draft(
+def test_brief_with_dead_links_is_not_drafted(
     factory: sessionmaker[Session], world: dict[str, Any], cfg: AppConfig
 ) -> None:
     with factory() as s:
         b = _brief(s, "amina@x.ng", world["promise"])
         s.commit()
-        verifier(s, FakeFetcher({}), FakeLLM(relevant("S1")), cfg).run(only=b.group_id)
+        out = evidence.write_update(
+            s, b.group_id, fetcher=FakeFetcher(), llm=FakeLLM(), cfg=cfg, now=NOW
+        )
         s.commit()
+        assert out.state == "needs_sources" and out.article is None
         group = s.get(ArticleGroup, b.group_id)
         assert group is not None and group.state == "needs_sources"
         assert not s.scalars(select(Article).where(Article.article_group_id == b.group_id)).all()
@@ -150,21 +149,21 @@ def test_coordinator_can_start_only_brief_jobs_on_own_meters(
     fake = Launcher()
     jid = jobs.start_job(
         factory,
-        kind="write_brief",
+        kind="write_update",
         target=str(b.group_id),
         actor=amina,
         now=NOW,
         launcher=fake,
         wait=True,
     )
-    assert fake.calls == [["write-brief", "--group", str(b.group_id)]]
+    assert fake.calls == [["write-update", "--group", str(b.group_id)]]
     with factory() as s:
         job = s.get(Job, jid)
         assert job is not None and job.state == "done"
     with pytest.raises(AccessError, match="target not found"):
         jobs.start_job(
             factory,
-            kind="write_brief",
+            kind="write_update",
             target=str(b.group_id),
             actor=bayo,
             now=NOW,
@@ -195,7 +194,7 @@ def test_write_update_from_promise_page(
         data={"csrf": token, "description": DESC, "rating": "broken", "urls": BRIEF_URL},
     )
     assert r.status_code == 200 and "Update requested" in r.text
-    assert launcher.calls[-1][:2] == ["write-brief", "--group"]
+    assert launcher.calls[-1][:2] == ["write-update", "--group"]
     assert "Updates requested" in r.text and DESC in r.text
     # A coordinator of another meter cannot even see the form's target.
     client.post("/logout", data={"csrf": csrf(client, "/overview")})

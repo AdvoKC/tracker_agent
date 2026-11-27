@@ -2,22 +2,19 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from promise_monitor.agents.publisher import publish_approved, render_markdown, render_site
 from promise_monitor.config import AppConfig, load_app_config
-from promise_monitor.db.models import Article, ArticleGroup, ChangeEvent, Meter, Run
+from promise_monitor.db.models import Meter, Run
+from promise_monitor.domain.markdown import render_markdown
 from promise_monitor.notify import MemoryMailer, Notifier, RunReport, heartbeat_issues
 from tests.conftest import REPO_ROOT
+from tests.seed import NOW
 from tests.unit.test_monitor import METER_ID, FakeSite
 from tests.unit.test_monitor import session as session
 from tests.unit.test_monitor import site as site
-from tests.unit.test_review_queue import drafted as drafted
-from tests.unit.test_verifier import NOW
 
 
 @pytest.fixture
@@ -25,86 +22,10 @@ def app_cfg() -> AppConfig:
     return load_app_config(REPO_ROOT / "config")
 
 
-def approve(session: Session, art: Article) -> None:
-    art.state = "approved"
-    art.approved_at = NOW
-    session.commit()
-
-
-# ----------------------------------------------------------------------------- publisher
-
-
 def test_markdown_is_safe_and_links_are_noopener() -> None:
     html = render_markdown('Hi <script>alert(1)</script> [the report](https://a.ng/x "t")')
     assert "<script>" not in html and "&lt;script&gt;" in html
     assert 'rel="noopener noreferrer"' in html and 'href="https://a.ng/x"' in html
-
-
-def test_only_approved_articles_are_published_and_rendered(
-    drafted: Article,
-    session: Session,
-    app_cfg: AppConfig,
-    tmp_path: Path,
-) -> None:
-    out = tmp_path / "site"
-    assert publish_approved(session, NOW) == []  # in_review is never published
-    res = render_site(session, app_cfg, NOW, out)
-    assert "No updates have been published yet" in (out / "index.html").read_text()
-    assert res.pages == 1
-
-    approve(session, drafted)
-    assert publish_approved(session, NOW) == [drafted.article_id]
-    render_site(session, app_cfg, NOW, out)
-    art = session.get(Article, drafted.article_id)
-    assert art is not None and art.state == "published" and art.published_at is not None
-    group = session.get(ArticleGroup, art.article_group_id)
-    assert group is not None and group.state == "published"
-    assert set(
-        session.scalars(
-            select(ChangeEvent.state).where(ChangeEvent.article_group_id == group.group_id)
-        )
-    ) == {"published"}
-    pages = list((out / "meters").glob("*.html"))
-    assert len(pages) == 1
-    page = pages[0].read_text()
-    assert art.headline in page
-    assert 'class="badge kept"' in page and "(was " in page
-    assert 'rel="noopener noreferrer"' in page
-    assert (out / "style.css").exists()
-    assert oct(out.stat().st_mode & 0o777) == "0o755"
-    index = (out / "index.html").read_text()
-    assert "1 update ·" in index and pages[0].name in index
-
-
-def test_headline_is_escaped(
-    drafted: Article, session: Session, app_cfg: AppConfig, tmp_path: Path
-) -> None:
-    drafted.headline = "Budget <b>bold</b> & more"
-    approve(session, drafted)
-    publish_approved(session, NOW)
-    render_site(session, app_cfg, NOW, tmp_path / "site")
-    page = next((tmp_path / "site" / "meters").glob("*.html")).read_text()
-    assert "Budget &lt;b&gt;bold&lt;/b&gt; &amp; more" in page
-
-
-def test_failed_render_keeps_previous_site(
-    session: Session,
-    app_cfg: AppConfig,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    out = tmp_path / "site"
-    render_site(session, app_cfg, NOW, out)
-    before = (out / "index.html").read_text()
-
-    def boom(*a: object, **k: object) -> None:
-        raise RuntimeError("disk full")
-
-    monkeypatch.setattr("promise_monitor.agents.publisher.shutil.copyfile", boom)
-    with pytest.raises(RuntimeError):
-        render_site(session, app_cfg, NOW + timedelta(hours=1), out)
-    assert (out / "index.html").read_text() == before
-    assert [p.name for p in tmp_path.iterdir()] == ["site"]  # temp dir cleaned up
 
 
 # ----------------------------------------------------------------------------- notifier
@@ -124,13 +45,12 @@ def test_digest_goes_to_coordinator_or_admin(
 
     Runner(session, site, app_cfg.tunables.monitor)()  # creates nothing new, but meter exists
     mailer = MemoryMailer()
-    rep = report(
-        new_rows={METER_ID: ["draft: Senate passes bill"]}, stale={METER_ID: ["Old draft"]}
-    )
+    rep = report(evidence={METER_ID: 3}, stale={METER_ID: ["Old draft"]})
     Notifier(session, mailer, admin_email="admin@x.ng").notify(rep)
     [(to, subject, body)] = mailer.sent  # status ok, no warnings → no admin alert
-    assert to == ["admin@x.ng"] and "2 item(s) to review" in subject
-    assert "NEW    draft: Senate passes bill" in body and "STALE  Old draft" in body
+    assert to == ["admin@x.ng"] and "4 item(s) to review" in subject
+    assert "NEW    3 piece(s) of news evidence" in body and "STALE  Old draft" in body
+    assert "Evidence page" in body
     assert "no coordinator assigned" in body
 
     meter = session.get(Meter, METER_ID)
@@ -223,9 +143,7 @@ def test_digest_goes_to_temporary_cover_too(
     )
     session.commit()
     mailer = MemoryMailer()
-    Notifier(session, mailer, admin_email="admin@x.ng").notify(
-        report(new_rows={METER_ID: ["draft: X"]})
-    )
+    Notifier(session, mailer, admin_email="admin@x.ng").notify(report(evidence={METER_ID: 1}))
     assert sorted(to[0] for to, _s, _b in mailer.sent) == ["amina@x.ng", "bayo@x.ng"]
 
 

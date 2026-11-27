@@ -11,7 +11,6 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
@@ -20,14 +19,10 @@ import typer
 from sqlalchemy import Engine, select
 
 from promise_monitor import __version__
-from promise_monitor.access import audit
-from promise_monitor.agents.classifier import classify
+from promise_monitor.access import AccessError, audit
 from promise_monitor.agents.discovery import SiteDownError, apply_discovery, collect, priority_key
 from promise_monitor.agents.monitor import monitor_meter
 from promise_monitor.agents.news_scout import run_news_scout
-from promise_monitor.agents.publisher import publish_approved, render_site
-from promise_monitor.agents.review_queue import ReviewQueue
-from promise_monitor.agents.verifier import Verifier
 from promise_monitor.agents.writer import (
     DeferredError,
     Drafter,
@@ -45,16 +40,13 @@ from promise_monitor.db.base import (
 from promise_monitor.db.lock import run_lock
 from promise_monitor.db.models import (
     Article,
-    ArticleGroup,
-    ArticleGroupSource,
-    ChangeEvent,
     Meter,
     Run,
-    Source,
     User,
 )
 from promise_monitor.domain.fetch import SafeFetcher
 from promise_monitor.evals import build_cases, qa_context
+from promise_monitor.evidence import write_update
 from promise_monitor.house_style import house_examples
 from promise_monitor.llm.base import LLMError
 from promise_monitor.llm.factory import make_llm
@@ -63,8 +55,6 @@ from promise_monitor.logging_setup import configure_logging, get_logger
 from promise_monitor.notify import Mailer, MemoryMailer, NullMailer, RunReport, make_mailer
 from promise_monitor.pipeline import DailyRun, PipelineDeps
 from promise_monitor.settings_store import effective_config
-from promise_monitor.shadow import build_report
-from promise_monitor.sheets.backend import GSpreadBackend, MemorySheets, SheetsBackend
 from promise_monitor.submissions import TokenBox, default_client_factory, token_box
 
 app = typer.Typer(
@@ -166,53 +156,27 @@ def run(
         if full is not None
         else now.astimezone(tz).weekday() == cfg.tunables.monitor.full_sweep_weekday
     )
-    sheets: SheetsBackend | None = None
-    sheet_url: str | None = cfg.tunables.review.dashboard_url
-    if (
-        cfg.tunables.review.channel == "sheets"
-        and settings.review_spreadsheet_id
-        and settings.google_service_account_file
-    ):
-        sheet_url = f"https://docs.google.com/spreadsheets/d/{settings.review_spreadsheet_id}/edit"
-        try:
-            sheets = GSpreadBackend(
-                settings.review_spreadsheet_id, settings.google_service_account_file
-            )
-        except Exception as exc:
-            typer.echo(f"review sheet unavailable: {type(exc).__name__}: {exc}", err=True)
     mailer: Mailer = MemoryMailer() if no_email else make_mailer(settings)
     box: TokenBox | None = None
     try:
         box = token_box(settings)
     except ValueError as exc:
         typer.echo(f"submissions: {exc}; status checks skipped", err=True)
-    ua_contact = f" (+contact: {settings.admin_email})" if settings.admin_email else ""
     with (
         PromiseTrackerClient(cfg.tunables.api, contact=settings.admin_email) as api,
-        SafeFetcher(cfg.tunables.verifier, cfg.tunables.api.user_agent + ua_contact) as fetcher,
         _exclusive(engine, quiet_skip=True),
         make_session_factory(engine)() as session,
     ):
         deps = PipelineDeps(
             api=api,
-            fetcher=fetcher,
             llm=make_llm(cfg.tunables.llm),
-            sheets=sheets,
             mailer=mailer,
             admin_email=settings.admin_email,
-            review_sheet_url=sheet_url,
             log_dir=settings.log_dir,
             token_box=box,
             submission_client=default_client_factory(cfg, settings.admin_email),
         )
-        daily = DailyRun(session, cfg, deps, now=now, force_full=force_full)
-        if (
-            cfg.tunables.review.channel == "sheets"
-            and sheets is None
-            and settings.review_spreadsheet_id
-        ):
-            daily.report.degrade("review sheet configured but could not be opened")
-        report = daily.run()
+        report = DailyRun(session, cfg, deps, now=now, force_full=force_full).run()
     typer.echo(f"{report.status}: run {report.run_id}")
     for k, v in report.stats.items():
         typer.echo(f"  {k}: {v}")
@@ -296,10 +260,10 @@ def monitor(
         bool, typer.Option("--dry-run", help="Do everything, then roll back all DB writes.")
     ] = False,
     no_llm: Annotated[
-        bool, typer.Option("--no-llm", help="Rule-based scores only (no Claude calls).")
+        bool, typer.Option("--no-llm", help="Ignored (kept for old scripts): no LLM is used.")
     ] = False,
 ) -> None:
-    """Snapshot active meters, classify changes into events (PRD §3.2-3.3)."""
+    """Refresh active meters' promises: titles and ratings the News Scout and Writer use."""
     settings = get_settings()
     configure_logging(settings.log_dir, settings.log_level, console=False)
     cfg = load_app_config(settings.config_dir)
@@ -340,14 +304,7 @@ def monitor(
             "snapshots": 0,
             "details": 0,
             "removed": 0,
-            "events": 0,
-            "queued_groups": 0,
         }
-        llm = (
-            None
-            if no_llm
-            else RecordingLLMClient(make_llm(cfg.tunables.llm), session, run_row.run_id)
-        )
         statuses: dict[str, str] = {}
         rate_limited = False
         with PromiseTrackerClient(cfg.tunables.api, contact=settings.admin_email) as client:
@@ -362,17 +319,6 @@ def monitor(
                             datetime.now(UTC),
                             cfg.tunables.monitor,
                             force_full=force_full,
-                        )
-                        cls = classify(
-                            session,
-                            run_id=run_row.run_id,
-                            meter=m,
-                            diffs=res.diffs,
-                            removed=res.removed,
-                            news=[],
-                            cfg=cfg.tunables.classifier,
-                            llm=llm,
-                            now=datetime.now(UTC),
                         )
                 except RateLimitedError as exc:
                     typer.echo(f"rate limited, stopping: {exc}", err=True)
@@ -390,15 +336,12 @@ def monitor(
                 totals["snapshots"] += res.snapshots_written
                 totals["details"] += res.details_fetched
                 totals["removed"] += len(res.removed)
-                totals["events"] += len(cls.events)
-                totals["queued_groups"] += len(cls.groups)
                 typer.echo(
                     f"{res.status:<9} {m.name[:40]:<40} listed={res.listed:<3} "
                     f"details={res.details_fetched:<3} snapshots={res.snapshots_written:<3} "
                     f"diffs={len(res.diffs)} removed={len(res.removed)}"
                     + (f" ERRORS={len(res.errors)}" if res.errors else "")
                 )
-                _echo_events(cls.events)
             requests = client.request_count
 
         bad = rate_limited or any(
@@ -427,14 +370,6 @@ def monitor(
     )
 
 
-def _echo_events(events: list[ChangeEvent]) -> None:
-    for ev in events:
-        typer.echo(
-            f"    {ev.state:<7} {ev.change_type:<16} score={ev.score:<3} "
-            f"promise={ev.promise_id} {ev.score_reason[:60]}"
-        )
-
-
 @app.command("news-scan")
 def news_scan(
     max_calls: Annotated[
@@ -444,10 +379,10 @@ def news_scan(
         str | None, typer.Option("--meter", help="Only search this meter's promises.")
     ] = None,
     dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Search and classify, then roll back DB writes.")
+        bool, typer.Option("--dry-run", help="Search, then roll back DB writes.")
     ] = False,
 ) -> None:
-    """Search news for promises with Claude web search; classify findings (PRD §3.9)."""
+    """Search Nigerian news for promises (Claude web search); store evidence for review."""
     settings = get_settings()
     configure_logging(settings.log_dir, settings.log_level, console=False)
     cfg = load_app_config(settings.config_dir)
@@ -483,28 +418,11 @@ def news_scan(
         )
         typer.echo(
             f"searched={scout.searched} calls={scout.calls} failed_calls={scout.failed_calls} "
-            f"accepted={scout.accepted} rejected={dict(sorted(scout.rejected.items()))}"
+            f"pending={scout.accepted} rejected={dict(sorted(scout.rejected.items()))}"
         )
-        events = 0
-        groups = 0
-        for meter_id, findings in scout.findings.items():
+        for meter_id, n in scout.pending.items():
             meter = session.get(Meter, meter_id)
-            assert meter is not None
-            cls = classify(
-                session,
-                run_id=run_row.run_id,
-                meter=meter,
-                diffs=[],
-                removed=[],
-                news=findings,
-                cfg=cfg.tunables.classifier,
-                llm=llm,
-                now=datetime.now(UTC),
-            )
-            typer.echo(f"  {meter.name}")
-            _echo_events(cls.events)
-            events += len(cls.events)
-            groups += len(cls.groups)
+            typer.echo(f"  {meter.name if meter else meter_id}: {n} new evidence to review")
 
         bad = scout.auth_failed or scout.failed_calls > 0
         run_row.status = "degraded" if bad else "ok"
@@ -514,10 +432,8 @@ def news_scan(
                 "searched": scout.searched,
                 "calls": scout.calls,
                 "failed_calls": scout.failed_calls,
-                "accepted": scout.accepted,
+                "pending": scout.accepted,
                 "rejected": scout.rejected,
-                "events": events,
-                "queued_groups": groups,
             }
         }
         if dry_run:
@@ -529,97 +445,7 @@ def news_scan(
     if scout.auth_failed:
         typer.echo("Claude login failed: run `claude` once interactively and /login", err=True)
         raise typer.Exit(code=1)
-    typer.echo(f"{run_row.status}: events={events} queued_groups={groups}")
-
-
-@app.command()
-def verify(
-    limit: Annotated[int | None, typer.Option(help="Max article groups this run.")] = None,
-    group_id: Annotated[
-        str | None, typer.Option("--group", help="Re-verify just this article group.")
-    ] = None,
-    refresh: Annotated[bool, typer.Option("--refresh", help="Ignore the source cache.")] = False,
-    dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Verify, print, then roll back DB writes.")
-    ] = False,
-) -> None:
-    """Fetch and judge the sources of queued article groups (PRD §3.4)."""
-    settings = get_settings()
-    configure_logging(settings.log_dir, settings.log_level, console=False)
-    cfg = load_app_config(settings.config_dir)
-    try:
-        engine = make_engine(settings.database_url)
-    except DatabaseNotConfiguredError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from exc
-    cfg = _effective(engine, cfg)
-
-    now = datetime.now(UTC)
-    ua = cfg.tunables.api.user_agent + (
-        f" (+source verification; contact: {settings.admin_email})" if settings.admin_email else ""
-    )
-    with _exclusive(engine), make_session_factory(engine)() as session:
-        run_row = Run(started_at=now, trigger="cli:verify" + (":dry-run" if dry_run else ""))
-        session.add(run_row)
-        session.flush()
-        if not dry_run:
-            session.commit()
-        structlog.contextvars.bind_contextvars(run_id=str(run_row.run_id))
-        llm = RecordingLLMClient(make_llm(cfg.tunables.llm), session, run_row.run_id)
-        with SafeFetcher(cfg.tunables.verifier, ua) as fetcher:
-            verifier = Verifier(
-                session,
-                fetcher,
-                llm,
-                cfg=cfg.tunables.verifier,
-                public_promise_url=cfg.tunables.api.public_promise_url,
-                now=now,
-            )
-            only = None
-            if group_id:
-                only = uuid.UUID(group_id)
-                try:
-                    verifier.requeue(only, refresh=refresh)
-                except ValueError as exc:
-                    typer.echo(str(exc), err=True)
-                    raise typer.Exit(code=1) from exc
-            res = verifier.run(limit, only=only)
-
-        for gid in res.group_ids:
-            group = session.get(ArticleGroup, gid)
-            if group is None:
-                continue
-            typer.echo(f"{group.state:<13} group={gid} promise={group.promise_id}")
-            for ags, src in session.execute(
-                select(ArticleGroupSource, Source)
-                .join(Source, Source.source_id == ArticleGroupSource.source_id)
-                .where(ArticleGroupSource.group_id == gid)
-            ):
-                conf = ags.relevance_confidence
-                typer.echo(
-                    f"    {ags.verdict:<16} {ags.role:<12} fetch={src.fetch_status:<9} "
-                    f"conf={'-' if conf is None else round(conf, 2)} {src.url[:90]}"
-                )
-            for note in group.notes or []:
-                typer.echo(f"    note: {note[:140]}")
-
-        run_row.status = "degraded" if (res.deferred or res.auth_failed) else "ok"
-        run_row.finished_at = datetime.now(UTC)
-        run_row.stats = {"verify": {k: v for k, v in res.__dict__.items() if k != "group_ids"}}
-        if dry_run:
-            session.rollback()
-            typer.echo("dry run: all DB writes rolled back")
-        else:
-            session.commit()
-        structlog.contextvars.clear_contextvars()
-    typer.echo(
-        f"{run_row.status}: groups={res.groups} verified={res.verified} "
-        f"needs_sources={res.needs_sources} deferred={res.deferred} fetched={res.fetched} "
-        f"cache_hits={res.cache_hits} llm_calls={res.llm_calls}"
-    )
-    if res.auth_failed:
-        typer.echo("Claude login failed: run `claude` once interactively and /login", err=True)
-        raise typer.Exit(code=1)
+    typer.echo(f"{run_row.status}: {scout.accepted} new evidence waiting on the dashboard")
 
 
 @app.command()
@@ -632,7 +458,7 @@ def write(
         str | None, typer.Option("--group", help="Draft only this verified article group.")
     ] = None,
 ) -> None:
-    """Draft articles for verified groups: Writer → QA → Editor, ≤3 rewrites (PRD §3.5-3.6)."""
+    """Draft articles for verified groups: Writer → QA, ≤3 rewrites (PRD §3.5-3.6)."""
     try:
         only = uuid.UUID(group) if group else None
     except ValueError as exc:
@@ -694,11 +520,14 @@ def write(
         raise typer.Exit(code=1)
 
 
-@app.command("write-brief")
-def write_brief(
-    group_id: Annotated[str, typer.Option("--group", help="Article group of the brief.")],
+@app.command("write-update")
+def write_update_cmd(
+    group_id: Annotated[str, typer.Option("--group", help="Article group to write up.")],
 ) -> None:
-    """Verify the sources of one coordinator brief, then draft its article (dashboard job)."""
+    """Write the update for accepted evidence or a coordinator brief (dashboard job).
+
+    Fetches the links (best effort, for the Writer), drafts, runs QA; the draft lands in review.
+    """
     settings = get_settings()
     configure_logging(settings.log_dir, settings.log_level, console=False)
     cfg = load_app_config(settings.config_dir)
@@ -715,67 +544,40 @@ def write_brief(
         raise typer.Exit(code=1) from exc
     now = datetime.now(UTC)
     ua = cfg.tunables.api.user_agent + (
-        f" (+source verification; contact: {settings.admin_email})" if settings.admin_email else ""
+        f" (+evidence check; contact: {settings.admin_email})" if settings.admin_email else ""
     )
     with _exclusive(engine), make_session_factory(engine)() as session:
-        group = session.get(ArticleGroup, gid)
-        if group is None or group.state != "queued":
-            typer.echo("brief not found, or already processed", err=True)
-            raise typer.Exit(code=1)
-        run_row = Run(started_at=now, trigger="cli:write-brief")
+        run_row = Run(started_at=now, trigger="cli:write-update")
         session.add(run_row)
-        session.flush()
         session.commit()
         structlog.contextvars.bind_contextvars(run_id=str(run_row.run_id))
         llm = RecordingLLMClient(make_llm(cfg.tunables.llm), session, run_row.run_id)
-        typer.echo("checking the source links…")
-        with SafeFetcher(cfg.tunables.verifier, ua) as fetcher:
-            vres = Verifier(
-                session,
-                fetcher,
-                llm,
-                cfg=cfg.tunables.verifier,
-                public_promise_url=cfg.tunables.api.public_promise_url,
-                now=now,
-            ).run(only=gid)
-        session.commit()
-        session.refresh(group)
-        for ags, src in session.execute(
-            select(ArticleGroupSource, Source)
-            .join(Source, Source.source_id == ArticleGroupSource.source_id)
-            .where(ArticleGroupSource.group_id == gid)
-        ):
-            typer.echo(f"  {ags.verdict:<16} {ags.role:<12} {src.url[:100]}")
-        for note in group.notes or []:
-            typer.echo(f"  note: {note[:160]}")
+        typer.echo("reading the source links…")
         status, code = "ok", 0
-        if group.state == "verified":
-            typer.echo("sources verified; drafting the article…")
-            drafter = Drafter(
-                session,
-                llm,
-                cfg=cfg.tunables.article,
-                banned_terms=cfg.banned_terms,
-                public_promise_url=cfg.tunables.api.public_promise_url,
-                now=now,
-            )
-            try:
-                art = drafter.draft(group)
+        try:
+            with SafeFetcher(cfg.tunables.fetch, ua) as fetcher:
+                out = write_update(session, gid, fetcher=fetcher, llm=llm, cfg=cfg, now=now)
+        except AccessError as exc:
+            session.rollback()
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+        except (LLMError, DeferredError) as exc:
+            session.commit()  # sources are kept; the group stays verified for a retry
+            out = None
+            status, code = "degraded", 1
+            typer.echo(f"Claude unavailable, try again later: {exc}", err=True)
+        if out is not None:
+            for note in out.notes:
+                typer.echo(f"  note: {note[:160]}")
+            if out.article is not None:
+                art = out.article
                 typer.echo(f"[{art.state}] {art.word_count} words  article={art.article_id}")
                 typer.echo(f"  HEADLINE: {art.headline}\n  {art.body_markdown}")
                 for flag in art.qa_flags:
                     typer.echo(f"  FLAG: {flag}")
-            except (LLMError, DeferredError) as exc:
-                status, code = "degraded", 1
-                typer.echo(f"drafting deferred to the next daily run: {exc}", err=True)
-        elif group.state == "needs_sources":
-            typer.echo("no source could be verified: saved as an evidence lead, not drafted")
-        else:
-            status, code = "degraded", 1
-            typer.echo(f"verification deferred (state {group.state}); the daily run retries")
-        run_row.status = status
-        run_row.finished_at = datetime.now(UTC)
-        run_row.stats = {"verify": {"deferred": vres.deferred, "llm_calls": vres.llm_calls}}
+            else:
+                typer.echo("no link could be read (dead link): nothing drafted")
+        run_row.status, run_row.finished_at = status, datetime.now(UTC)
         session.commit()
         structlog.contextvars.clear_contextvars()
     if code:
@@ -850,7 +652,7 @@ def redraft(
 def eval_writer(
     cases: Annotated[int | None, typer.Option(help="Run only the first N cases.")] = None,
 ) -> None:
-    """Run the real Writer+Editor loop on fixture cases; report the QA pass rate (P5 exit)."""
+    """Run the real Writer loop on fixture cases; report the QA pass rate."""
     settings = get_settings()
     configure_logging(settings.log_dir, settings.log_level, console=False)
     cfg = load_app_config(settings.config_dir)
@@ -895,101 +697,6 @@ def eval_writer(
     typer.echo(f"\npass rate: {passed}/{len(results)} = {rate:.0%} (target >= 90%); details: {out}")
     if rate < 0.9:
         raise typer.Exit(code=1)
-
-
-@app.command("review-sync")
-def review_sync(
-    dry_run: Annotated[
-        bool,
-        typer.Option("--dry-run", help="Use an in-memory sheet and roll back DB writes."),
-    ] = False,
-) -> None:
-    """Sync the coordinators' Google Sheet: read decisions, mark stale, push new rows."""
-    settings = get_settings()
-    configure_logging(settings.log_dir, settings.log_level, console=False)
-    cfg = load_app_config(settings.config_dir)
-    try:
-        engine = make_engine(settings.database_url)
-    except DatabaseNotConfiguredError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from exc
-    cfg = _effective(engine, cfg)
-
-    sheets: SheetsBackend
-    if dry_run:
-        sheets = MemorySheets()
-    else:
-        if not (settings.review_spreadsheet_id and settings.google_service_account_file):
-            typer.echo(
-                "PM_REVIEW_SPREADSHEET_ID and PM_GOOGLE_SERVICE_ACCOUNT_FILE must be set "
-                "(see .env.example; run scripts/setup_google_sheets.sh)",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        try:
-            sheets = GSpreadBackend(
-                settings.review_spreadsheet_id, settings.google_service_account_file
-            )
-        except Exception as exc:
-            typer.echo(f"cannot open the review spreadsheet: {type(exc).__name__}: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-
-    now = datetime.now(UTC)
-    with _exclusive(engine), make_session_factory(engine)() as session:
-        res = ReviewQueue(session, sheets, cfg, now=now, admin_email=settings.admin_email).sync()
-        if dry_run:
-            assert isinstance(sheets, MemorySheets)
-            for title, grid in sheets.tabs.items():
-                typer.echo(f"[tab] {title}: {len(grid) - 1} row(s)")
-            session.rollback()
-            typer.echo("dry run: in-memory sheet, all DB writes rolled back")
-        else:
-            session.commit()
-    typer.echo(
-        f"pushed_articles={res.pushed_articles} pushed_leads={res.pushed_leads} "
-        f"approved={len(res.approved)} rejected={len(res.rejected)} "
-        f"qa_failed={len(res.qa_failed)} edited_ok={len(res.edited_ok)} "
-        f"dismissed_leads={len(res.dismissed_leads)} stale={len(res.stale)} "
-        f"unknown_decisions={res.unknown_decisions}"
-    )
-    if res.unassigned_meters:
-        typer.echo(
-            f"{len(res.unassigned_meters)} active meter(s) have no coordinator email "
-            "(fill the 'coordinators' tab): "
-            + ", ".join(res.unassigned_meters[:5])
-            + ("…" if len(res.unassigned_meters) > 5 else "")
-        )
-
-
-@app.command()
-def publish(
-    out: Annotated[
-        Path | None, typer.Option(help="Output directory (default: site.out_dir).")
-    ] = None,
-) -> None:
-    """Publish coordinator-approved articles and re-render the static site."""
-    settings = get_settings()
-    configure_logging(settings.log_dir, settings.log_level, console=False)
-    cfg = load_app_config(settings.config_dir)
-    try:
-        engine = make_engine(settings.database_url)
-    except DatabaseNotConfiguredError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from exc
-    cfg = _effective(engine, cfg)
-    now = datetime.now(UTC)
-    if not cfg.tunables.publish.enabled:
-        typer.echo(
-            "shadow mode: publish.enabled is false in config/settings.yaml; nothing published"
-        )
-        return
-    with _exclusive(engine), make_session_factory(engine)() as session:
-        ids = publish_approved(session, now)
-        res = render_site(session, cfg, now, out)
-        session.commit()
-    typer.echo(
-        f"published {len(ids)} new article(s); rendered {res.pages} page(s) to {res.out_dir}"
-    )
 
 
 @app.command("notify-test")
@@ -1049,24 +756,6 @@ def alert(
         raise typer.Exit(code=1)
     mailer.send([settings.admin_email], f"[promise-monitor] CRASH: {unit}", "\n".join(lines))
     typer.echo("alert sent")
-
-
-@app.command("shadow-report")
-def shadow_report(
-    days: Annotated[int, typer.Option(help="Window to report on.")] = 14,
-) -> None:
-    """Summarise the shadow period and say whether publishing can be switched on (P8 exit)."""
-    settings = get_settings()
-    try:
-        engine = make_engine(settings.database_url)
-    except DatabaseNotConfiguredError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from exc
-    with make_session_factory(engine)() as session:
-        rep = build_report(session, datetime.now(UTC), days)
-    typer.echo("\n".join(rep.lines))
-    if not rep.passed:
-        raise typer.Exit(code=1)
 
 
 @app.command("create-superadmin")

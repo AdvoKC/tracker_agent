@@ -1,12 +1,13 @@
 """The daily run (PRD §5.2): one function, stage by stage, each stage isolated.
 
 Order:
-  heartbeat → review_pull → submissions_poll → publish → discover → monitor (+classify)
-  → news (+classify)
-  → verify → write → review_push → notify
-A stage that raises is recorded on the RunReport and the run continues where it is safe
-(e.g. if the tracker API is down, monitoring is skipped but publishing, review sync and
-notifications still happen). Every stage commits its own work.
+  housekeeping → heartbeat → submissions_poll → discover → refresh promises → news
+  → review (stale drafts) → notify
+The run only FINDS evidence. Coordinators accept or reject it on the dashboard's Evidence
+page, and each accepted item is written up on demand (``evidence.py``). A stage that raises
+is recorded on the RunReport and the run continues where it is safe (e.g. if the tracker API
+is down, the promise refresh is skipped but news search and notifications still happen).
+Every stage commits its own work.
 """
 
 from __future__ import annotations
@@ -22,23 +23,18 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from promise_monitor.agents.classifier import classify
 from promise_monitor.agents.discovery import SiteDownError, apply_discovery, collect
 from promise_monitor.agents.monitor import monitor_meter
 from promise_monitor.agents.news_scout import run_news_scout
-from promise_monitor.agents.publisher import publish_approved, render_site
-from promise_monitor.agents.review_queue import ReviewQueue, SyncResult
-from promise_monitor.agents.verifier import Fetcher, Verifier
-from promise_monitor.agents.writer import Drafter
 from promise_monitor.api.client import PromiseTrackerClient, RateLimitedError
 from promise_monitor.config import AppConfig
-from promise_monitor.db.models import Article, Meter, Run
+from promise_monitor.db.models import Meter, Run
+from promise_monitor.evidence import pending_counts
 from promise_monitor.llm.base import LLMClient
 from promise_monitor.llm.recording import RecordingLLMClient
 from promise_monitor.logging_setup import get_logger, prune_logs
 from promise_monitor.notify import Mailer, Notifier, RunReport, heartbeat_issues
-from promise_monitor.review import announce_new, mark_stale
-from promise_monitor.sheets.backend import SheetsBackend
+from promise_monitor.review import mark_stale
 from promise_monitor.submissions import ClientFactory, TokenBox, poll
 
 log = get_logger(__name__)
@@ -47,13 +43,9 @@ log = get_logger(__name__)
 @dataclass
 class PipelineDeps:
     api: PromiseTrackerClient
-    fetcher: Fetcher
     llm: LLMClient
-    sheets: SheetsBackend | None  # None = Sheets not configured (review stages skipped)
     mailer: Mailer
     admin_email: str | None
-    site_dir: Path | None = None
-    review_sheet_url: str | None = None
     log_dir: Path | None = None
     token_box: TokenBox | None = None  # PM_TOKEN_KEY (P12 submissions)
     submission_client: ClientFactory | None = None  # token → SubmissionClient
@@ -80,12 +72,11 @@ class DailyRun:
         session.add(run)
         session.commit()
         self.run_row = run
-        review_url = (
-            cfg.tunables.review.dashboard_url
-            if cfg.tunables.review.channel == "dashboard"
-            else deps.review_sheet_url
+        self.report = RunReport(
+            run_id=run.run_id,
+            started_at=self.now,
+            review_sheet_url=cfg.tunables.review.dashboard_url,
         )
-        self.report = RunReport(run_id=run.run_id, started_at=self.now, review_sheet_url=review_url)
         self.llm = RecordingLLMClient(deps.llm, session, run.run_id)
         self._api_down = False
 
@@ -100,19 +91,6 @@ class DailyRun:
             self.s.rollback()
             self.report.fail_stage(name, f"{type(exc).__name__}: {str(exc)[:300]}")
             log.exception("stage_failed", stage=name)
-
-    def _absorb_sync(self, res: SyncResult, push: bool) -> None:
-        for meter_id, rows in res.pushed_by_meter.items():
-            self.report.new_rows.setdefault(meter_id, []).extend(rows)
-        for meter_id, rows in res.stale_by_meter.items():
-            self.report.stale.setdefault(meter_id, []).extend(rows)
-        if push and res.unassigned_meters:
-            self.report.note(
-                f"{len(res.unassigned_meters)} active meter(s) have no coordinator email "
-                "(fill the 'coordinators' tab)"
-            )
-        if res.unknown_decisions:
-            self.report.note(f"{res.unknown_decisions} unrecognised decision value(s) in the Sheet")
 
     def _llm_auth_check(self) -> None:
         if self.llm.auth_failed:
@@ -132,34 +110,11 @@ class DailyRun:
             heartbeat_issues(self.s, self.cfg.tunables.notify, self.now, self.run_row.run_id)
         )
 
-    def review(self, push: bool) -> None:
-        if self.cfg.tunables.review.channel == "dashboard":
-            if push:  # dashboard review: no sync needed; mark stale + announce new for digests
-                for meter_id, rows in mark_stale(self.s, self.cfg, self.clock()).items():
-                    self.report.stale.setdefault(meter_id, []).extend(rows)
-                for meter_id, rows in announce_new(self.s, self.clock()).items():
-                    self.report.new_rows.setdefault(meter_id, []).extend(rows)
-                self.report.stats["review"] = {
-                    "new": sum(len(v) for v in self.report.new_rows.values()),
-                    "stale": sum(len(v) for v in self.report.stale.values()),
-                }
-            return
-        if self.deps.sheets is None:
-            if push:
-                self.report.note(
-                    "review sheet not configured: drafts were not sent to coordinators"
-                )
-            return
-        res = ReviewQueue(
-            self.s, self.deps.sheets, self.cfg, now=self.clock(), admin_email=self.deps.admin_email
-        ).sync()
-        self._absorb_sync(res, push)
-        self.report.stats[f"review_{'push' if push else 'pull'}"] = {
-            "pushed": res.pushed_articles + res.pushed_leads,
-            "approved": len(res.approved),
-            "rejected": len(res.rejected),
-            "stale": len(res.stale),
-        }
+    def review(self) -> None:
+        """Drafts nobody acted on for ``stale_after_days`` become stale (digest lists them)."""
+        for meter_id, rows in mark_stale(self.s, self.cfg, self.clock()).items():
+            self.report.stale.setdefault(meter_id, []).extend(rows)
+        self.report.stats["review"] = {"stale": sum(len(v) for v in self.report.stale.values())}
 
     def submissions_poll(self) -> None:
         """What Promise Tracker decided about the articles coordinators sent (PRD §8d)."""
@@ -183,23 +138,6 @@ class DailyRun:
             "changed": sum(len(v) for v in res.changed.values()),
             "errors": len(res.errors),
         }
-
-    def publish(self) -> None:
-        if not self.cfg.tunables.publish.enabled:
-            held = self.s.scalars(
-                select(Article.article_id).where(Article.state == "approved")
-            ).all()
-            self.report.note(
-                f"shadow mode: publishing is off; {len(held)} approved article(s) held"
-            )
-            self.report.stats["published"] = 0
-            self.report.stats["held_approved"] = len(held)
-            return
-        ids = publish_approved(self.s, self.clock())
-        out = render_site(self.s, self.cfg, self.clock(), self.deps.site_dir)
-        self.report.published.extend(ids)
-        self.report.site_dir = str(out.out_dir)
-        self.report.stats["published"] = len(ids)
 
     def discover(self) -> None:
         collected = collect(self.deps.api, self.cfg.states)
@@ -233,7 +171,7 @@ class DailyRun:
                 .order_by(Meter.priority_rank, Meter.name)
             )
         )
-        totals = {"diffs": 0, "events": 0, "queued_groups": 0}
+        totals = {"changed_promises": 0}
         for m in meters:
             try:
                 with self.s.begin_nested():
@@ -245,17 +183,6 @@ class DailyRun:
                         self.clock(),
                         self.cfg.tunables.monitor,
                         force_full=self.force_full,
-                    )
-                    cls = classify(
-                        self.s,
-                        run_id=self.run_row.run_id,
-                        meter=m,
-                        diffs=res.diffs,
-                        removed=res.removed,
-                        news=[],
-                        cfg=self.cfg.tunables.classifier,
-                        llm=self.llm,
-                        now=self.clock(),
                     )
             except RateLimitedError as exc:
                 self.report.degrade(
@@ -281,10 +208,7 @@ class DailyRun:
                 self.report.degrade(f"{m.name}: {len(res.errors)} promise detail fetch(es) failed")
             if res.removed:
                 self.report.note(f"{m.name}: {len(res.removed)} promise(s) no longer listed")
-            totals["diffs"] += len(res.diffs)
-            totals["events"] += len(cls.events)
-            totals["queued_groups"] += len(cls.groups)
-        self._llm_auth_check()
+            totals["changed_promises"] += len(res.diffs)
         self.report.stats["monitor"] = totals
 
     def news(self) -> None:
@@ -298,22 +222,8 @@ class DailyRun:
             cfg=self.cfg.tunables.news,
             sources=self.cfg.news_sources,
         )
-        groups = 0
-        for meter_id, findings in scout.findings.items():
-            meter = self.s.get(Meter, meter_id)
-            assert meter is not None
-            cls = classify(
-                self.s,
-                run_id=self.run_row.run_id,
-                meter=meter,
-                diffs=[],
-                removed=[],
-                news=findings,
-                cfg=self.cfg.tunables.classifier,
-                llm=self.llm,
-                now=self.clock(),
-            )
-            groups += len(cls.groups)
+        for meter_id, n in pending_counts(self.s, self.run_row.run_id).items():
+            self.report.evidence[meter_id] = n
         if scout.failed_calls:
             self.report.degrade(
                 f"news scout: {scout.failed_calls} of {scout.calls} search call(s) failed"
@@ -321,39 +231,8 @@ class DailyRun:
         self._llm_auth_check()
         self.report.stats["news"] = {
             "searched": scout.searched,
-            "accepted": scout.accepted,
-            "queued_groups": groups,
-        }
-
-    def verify(self) -> None:
-        res = Verifier(
-            self.s,
-            self.deps.fetcher,
-            self.llm,
-            cfg=self.cfg.tunables.verifier,
-            public_promise_url=self.cfg.tunables.api.public_promise_url,
-            now=self.clock(),
-        ).run()
-        if res.deferred:
-            self.report.degrade(f"verifier: {res.deferred} group(s) deferred (LLM unavailable)")
-        self._llm_auth_check()
-        self.report.stats["verify"] = {"verified": res.verified, "needs_sources": res.needs_sources}
-
-    def write(self) -> None:
-        res = Drafter(
-            self.s,
-            self.llm,
-            cfg=self.cfg.tunables.article,
-            banned_terms=self.cfg.banned_terms,
-            public_promise_url=self.cfg.tunables.api.public_promise_url,
-            now=self.clock(),
-        ).run()
-        if res.deferred:
-            self.report.degrade(f"writer: {res.deferred} group(s) deferred (LLM unavailable)")
-        self._llm_auth_check()
-        self.report.stats["write"] = {
-            "in_review": res.in_review,
-            "needs_attention": res.needs_attention,
+            "pending": scout.accepted,
+            "rejected": scout.rejected,
         }
 
     def notify(self) -> None:
@@ -373,15 +252,11 @@ class DailyRun:
         try:
             self._stage("housekeeping", self.housekeeping)
             self._stage("heartbeat", self.heartbeat)
-            self._stage("review_pull", lambda: self.review(push=False))
             self._stage("submissions_poll", self.submissions_poll)
-            self._stage("publish", self.publish)
             self._stage("discover", self.discover)
             self._stage("monitor", self.monitor)
             self._stage("news", self.news)
-            self._stage("verify", self.verify)
-            self._stage("write", self.write)
-            self._stage("review_push", lambda: self.review(push=True))
+            self._stage("review", self.review)
             self._stage("notify", self.notify)
             self.run_row.status = self.report.status
             self.run_row.finished_at = self.clock()

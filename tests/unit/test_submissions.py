@@ -15,7 +15,17 @@ from promise_monitor import access, review, submissions
 from promise_monitor.access import AccessError
 from promise_monitor.api.submissions import Pacer, SubmissionClient
 from promise_monitor.config import AppConfig
-from promise_monitor.db.models import Article, AuditLog, PtSubmission, PtToken, User
+from promise_monitor.db.models import (
+    Article,
+    AuditLog,
+    Meter,
+    PromiseIndex,
+    PromiseSnapshot,
+    PtSubmission,
+    PtToken,
+    User,
+)
+from promise_monitor.domain.qa import STATUS_LABELS
 from promise_monitor.notify import MemoryMailer
 from promise_monitor.pipeline import DailyRun, PipelineDeps
 from promise_monitor.submissions import TokenBox
@@ -26,6 +36,7 @@ from tests.unit.test_monitor import METER_ID
 
 TOKEN = "ptsub_" + "k" * 40
 OTHER = "ptsub_" + "o" * 40
+SECOND = "ptsub_" + "n" * 40
 
 
 @pytest.fixture
@@ -40,9 +51,13 @@ def box() -> TokenBox:
 
 @pytest.fixture
 def backend(world: dict[str, Any]) -> FakeSubmissionBackend:  # noqa: F811
-    b = FakeSubmissionBackend(promise_meters={str(world["promise"]): str(METER_ID)})
+    b = FakeSubmissionBackend(
+        promise_meters={str(world["promise"]): str(METER_ID)},
+        ratings={str(world["promise"]): "not_yet_rated"},  # as in the seeded snapshot
+    )
     b.tokens[TOKEN] = FakeToken(meter_ids=[str(METER_ID)])
-    b.tokens[OTHER] = FakeToken(meter_ids=[str(world["kano"])])
+    b.tokens[OTHER] = FakeToken(meter_ids=[str(world["kano"])], email="bayo@x.ng")
+    b.tokens[SECOND] = FakeToken(meter_ids=[str(METER_ID)], email="Amina@X.ng ")
     return b
 
 
@@ -109,7 +124,7 @@ def test_new_token_replaces_the_old_one(
 ) -> None:
     with factory() as s:
         first = with_token(s, "amina@x.ng", TOKEN, box, backend, on)
-        second = with_token(s, "amina@x.ng", OTHER, box, backend, on)
+        second = with_token(s, "amina@x.ng", SECOND, box, backend, on)  # email case/space ok
         assert first.revoked_at == NOW and second.revoked_at is None
         assert submissions.active_token(s, user(s, "amina@x.ng").user_id, NOW) is second
         assert submissions.remove_token(s, user(s, "amina@x.ng"), NOW)
@@ -123,6 +138,8 @@ def test_new_token_replaces_the_old_one(
         ("ptsub_" + "z" * 40, None, "token check failed"),
         (TOKEN, {"scopes": ["read"]}, "missing scope"),
         (TOKEN, {"expires_at": "2026-01-01T00:00:00+00:00"}, "expired"),
+        (TOKEN, {"email": "someone.else@x.ng"}, "different email"),
+        (TOKEN, {"email": None}, "which account"),
     ],
 )
 def test_bad_tokens_are_refused(
@@ -159,7 +176,46 @@ def test_no_token_key_means_no_tokens(
 # ----------------------------------------------------------------------------- sending
 
 
-def test_assigned_coordinator_sends_once(
+def publish(
+    s: Session,
+    art: Article,
+    email: str,
+    conf: AppConfig,
+    box: TokenBox | None,
+    backend: FakeSubmissionBackend,
+    *,
+    rating_confirmed: bool = False,
+) -> PtSubmission:
+    return submissions.publish(
+        s,
+        art,
+        actor=user(s, email),
+        cfg=conf,
+        box=box,
+        client_for=factory_for(backend, conf),
+        now=NOW,
+        rating_confirmed=rating_confirmed,
+    )
+
+
+def rerate(art: Article, new: str, label: str) -> None:
+    """Turn the seeded news draft into a coordinator re-rating (Not Yet Rated → ``new``)."""
+    wi = dict(art.writer_input)
+    wi["promise"] = {**wi["promise"], "current_status": label}
+    wi["changes"] = [
+        {"type": "status_change", "old_status": "Not Yet Rated", "new_status": label},
+        *wi["changes"],
+    ]
+    art.writer_input = wi
+    old = "is rated, \u2018NOT YET RATED.\u2019"
+    assert old in art.body_markdown
+    art.body_markdown = art.body_markdown.replace(
+        old, f"is now rated, \u2018{label.upper()}.\u2019"
+    )
+    assert new in STATUS_LABELS
+
+
+def test_assigned_coordinator_publishes_live_once(
     factory: sessionmaker[Session],  # noqa: F811
     world: dict[str, Any],  # noqa: F811
     on: AppConfig,
@@ -171,48 +227,219 @@ def test_assigned_coordinator_sends_once(
         with_token(s, "amina@x.ng", TOKEN, box, backend, on)
         amina = user(s, "amina@x.ng")
         assert submissions.blockers(s, art, amina, on, NOW, box=box) == []
-        sub = submissions.send(
-            s, art, actor=amina, cfg=on, box=box, client_for=factory_for(backend, on), now=NOW
-        )
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
         s.commit()
-        assert sub.remote_state == "pending_review" and sub.submitted_by == amina.user_id
+        assert sub.remote_state == "published" and sub.submitted_by == amina.user_id
+        assert sub.remote_id == sub.remote_update_id and sub.remote_id in backend.updates
+        assert art.state == "published" and art.published_at is not None
         req = backend.requests[-1]
         assert req.headers["idempotency-key"] == str(art.article_id)
         body = json.loads(req.content)
         assert body["meter_id"] == str(METER_ID) and body["promise_id"] == str(art.promise_id)
-        assert body["body_markdown"] == art.body_markdown
+        # on the promise's own page the closing line doesn't link to itself
+        assert "[This promise](" in art.body_markdown
+        assert "[This promise](" not in body["body_markdown"]
+        assert (
+            body["body_markdown"]
+            .rstrip()
+            .endswith("This promise is rated, \u2018NOT YET RATED.\u2019")
+        )
+        assert body["update_type"] == "update"
+        # every update records the rating; this one keeps it
+        assert (body["status"], body["previous_status"]) == ("not_yet_rated", "not_yet_rated")
+        assert body["rating_source_url"] is None
+        assert (sub.rating_from, sub.rating_to) == ("not_yet_rated", "not_yet_rated")
+        assert not set(body) & {"rating", "last_published_status"}
         assert "<script" not in body["body_html"] and "<a href=" in body["body_html"]
         assert body["sources"] and body["external_ref"].endswith(str(art.article_id))
         assert "Promise Tracker" not in sub.body_text  # plain text, links → anchor text
-        # a second send is refused and makes no request
+        # a second publish is refused and makes no request
         n = len(backend.requests)
-        with pytest.raises(AccessError, match="already sent"):
-            submissions.send(
-                s, art, actor=amina, cfg=on, box=box, client_for=factory_for(backend, on), now=NOW
-            )
-        assert len(backend.requests) == n and len(backend.submissions) == 1
+        with pytest.raises(AccessError, match="already published"):
+            publish(s, art, "amina@x.ng", on, box, backend)
+        assert len(backend.requests) == n and len(backend.updates) == 1
         actions = [a.action for a in s.scalars(select(AuditLog))]
-        assert "pt_submission.send" in actions and "pt_submission.refused" in actions
+        assert "pt_update.publish" in actions and "pt_update.refused" in actions
 
 
-def test_retry_after_lost_commit_reuses_the_backend_submission(
+def test_retry_after_lost_commit_reuses_the_live_update(
     factory: sessionmaker[Session],  # noqa: F811
     world: dict[str, Any],  # noqa: F811
     on: AppConfig,
     box: TokenBox,
     backend: FakeSubmissionBackend,
 ) -> None:
-    """The POST succeeded but our commit didn't: sending again must not create a duplicate."""
+    """The POST succeeded but our commit didn't: publishing again must not duplicate it."""
     with factory() as s:
         art = approved(s, world, on)
         with_token(s, "amina@x.ng", TOKEN, box, backend, on)
-        amina = user(s, "amina@x.ng")
         with factory_for(backend, on)(TOKEN) as c:
-            first = c.create(submissions.build_payload(s, art), idempotency_key=str(art.article_id))
-        sub = submissions.send(
-            s, art, actor=amina, cfg=on, box=box, client_for=factory_for(backend, on), now=NOW
+            first = c.publish(
+                submissions.build_payload(s, art), idempotency_key=str(art.article_id)
+            )
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
+        assert sub.remote_id == first.update_id and len(backend.updates) == 1
+
+
+def test_unpublish_by_the_assigned_coordinator_only(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    make = factory_for(backend, on)
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        with_token(s, "bayo@x.ng", OTHER, box, backend, on)
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
+        with pytest.raises(AccessError, match="assigned"):
+            submissions.unpublish(
+                s, art, actor=user(s, "bayo@x.ng"), cfg=on, box=box, client_for=make, now=NOW
+            )
+        assert backend.updates[sub.remote_id]["state"] == "published"
+        submissions.unpublish(
+            s,
+            art,
+            actor=user(s, "amina@x.ng"),
+            cfg=on,
+            box=box,
+            client_for=make,
+            now=NOW,
+            note="figure was wrong",
         )
-        assert sub.remote_id == first.submission_id and len(backend.submissions) == 1
+        assert backend.updates[sub.remote_id]["state"] == "unpublished"
+        assert (sub.remote_state, sub.reviewer_note) == ("withdrawn", "figure was wrong")
+        # final: can't be published again, and unpublishing twice is refused
+        assert any("unpublished" in r for r in _refusal(s, art, "amina@x.ng", on, box))
+        with pytest.raises(AccessError, match="isn't live"):
+            submissions.unpublish(
+                s, art, actor=user(s, "amina@x.ng"), cfg=on, box=box, client_for=make, now=NOW
+            )
+        actions = [a.action for a in s.scalars(select(AuditLog))]
+        assert "pt_update.unpublish" in actions and "pt_update.unpublish_refused" in actions
+
+
+def test_a_draft_written_against_an_old_rating_is_refused(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        wi = dict(art.writer_input)
+        wi["promise"] = {**wi["promise"], "current_status": "Kept"}  # drafted when it was Kept
+        art.writer_input = wi
+        why = _refusal(s, art, "amina@x.ng", on, box)
+        assert any("written when it was \u2018Kept\u2019" in r for r in why)
+        with pytest.raises(AccessError, match="write a new update"):
+            publish(s, art, "amina@x.ng", on, box, backend)
+        assert backend.updates == {}
+
+
+def test_rating_moved_on_promise_tracker_since_the_last_refresh(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    """Our snapshot is a day old; the backend is authoritative and refuses (409)."""
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        backend.ratings[str(art.promise_id)] = "stalled"
+        with pytest.raises(AccessError, match="now rates this promise \u2018Stalled\u2019"):
+            publish(s, art, "amina@x.ng", on, box, backend)
+        assert backend.updates == {} and submissions.submission_for(s, art.article_id) is None
+        failed = s.scalars(select(AuditLog).where(AuditLog.action == "pt_update.failed")).one()
+        assert failed.after is not None and failed.after["error"] == "rating_moved"
+
+
+def test_a_rerating_update_changes_the_rating_with_scope_and_confirmation(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    with factory() as s:
+        art = approved(s, world, on)
+        rerate(art, "kept", "Kept")
+        plan = submissions.rating_plan(s, art)
+        assert (plan.before, plan.after, plan.rerates) == ("not_yet_rated", "kept", True)
+        # 1. a token without the rate scope can't
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        why = _refusal(s, art, "amina@x.ng", on, box)
+        assert any("updates:rate" in r for r in why), why
+        # 2. with the scope, the second confirmation is still required
+        backend.tokens[TOKEN].scopes.append("updates:rate")
+        tok = with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        assert "updates:rate" in tok.scopes
+        assert _refusal(s, art, "amina@x.ng", on, box) == []
+        with pytest.raises(AccessError, match="confirm the rating change"):
+            publish(s, art, "amina@x.ng", on, box, backend)
+        assert backend.updates == {}
+        # 3. confirmed: published, and the promise is now Kept
+        sub = publish(s, art, "amina@x.ng", on, box, backend, rating_confirmed=True)
+        body = json.loads(backend.requests[-1].content)
+        assert (body["status"], body["previous_status"]) == ("kept", "not_yet_rated")
+        assert body["rating_source_url"] == body["sources"][0]["url"]
+        assert (
+            body["body_markdown"].rstrip().endswith("This promise is now rated, \u2018KEPT.\u2019")
+        )
+        assert (sub.rating_from, sub.rating_to) == ("not_yet_rated", "kept")
+        assert backend.rating(str(art.promise_id)) == "kept"
+        # 4. unpublishing it restores the previous rating
+        st = submissions.unpublish(
+            s,
+            art,
+            actor=user(s, "amina@x.ng"),
+            cfg=on,
+            box=box,
+            client_for=factory_for(backend, on),
+            now=NOW,
+        )
+        assert st.promise_status == "not_yet_rated"
+        assert backend.rating(str(art.promise_id)) == "not_yet_rated"
+
+
+def test_no_update_sets_a_promise_back_to_not_yet_rated() -> None:
+    plan = submissions.RatingPlan(before="kept", after="not_yet_rated", live="kept")
+    assert any("Not Yet Rated" in r for r in plan.issues())
+    assert submissions.RatingPlan(before="kept", after="kept", live="kept").issues() == []
+
+
+def test_archived_meter_or_removed_promise_is_refused(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+) -> None:
+    with factory() as s:
+        art = approved(s, world, on)
+        idx = s.get(PromiseIndex, art.promise_id)
+        meter = s.get(Meter, art.meter_id)
+        assert idx is not None and meter is not None
+        assert submissions.target_blockers(s, art) == []
+        idx.present, idx.removed_at = False, NOW
+        meter.registry_status = "archived"
+        why = submissions.target_blockers(s, art)
+        assert any("archived" in r for r in why)
+        assert any("no longer on Promise Tracker" in r for r in why)
+
+
+def test_for_promise_page_only_unlinks_the_promise_itself() -> None:
+    url = "https://promisetracker.ng/blog/abc"
+    md = f"See [the report](https://punchng.com/a). [This promise]({url}/) is rated, X."
+    assert submissions.for_promise_page(md, url) == (
+        "See [the report](https://punchng.com/a). This promise is rated, X."
+    )
+    assert submissions.for_promise_page(md, "") == md
 
 
 def _refusal(
@@ -221,7 +448,7 @@ def _refusal(
     return submissions.blockers(s, art, user(s, email), conf, NOW, box=box)
 
 
-def test_who_may_send(
+def test_who_may_publish(
     factory: sessionmaker[Session],  # noqa: F811
     world: dict[str, Any],  # noqa: F811
     cfg: AppConfig,  # noqa: F811
@@ -236,14 +463,16 @@ def test_who_may_send(
         with_token(s, "bayo@x.ng", OTHER, box, backend, on)
         admin = user(s, "admin@x.ng")
         # superadmins aren't exempt: no assignment → no send (even with a covering token)
-        backend.tokens["ptsub_" + "s" * 40] = FakeToken(meter_ids=[str(METER_ID)])
+        backend.tokens["ptsub_" + "s" * 40] = FakeToken(
+            meter_ids=[str(METER_ID)], email="admin@x.ng"
+        )
         with_token(s, "admin@x.ng", "ptsub_" + "s" * 40, box, backend, on)
         assert any("assigned" in r for r in _refusal(s, art, "admin@x.ng", on, box))
         # another meter's coordinator: not assigned, and the token doesn't cover it
         bayo = _refusal(s, art, "bayo@x.ng", on, box)
         assert any("assigned" in r for r in bayo) and any("doesn't cover" in r for r in bayo)
-        # shadow mode / switched off
-        assert any("shadow mode" in r for r in _refusal(s, art, "amina@x.ng", cfg, box))
+        # switched off (the shipped config)
+        assert any("switched off" in r for r in _refusal(s, art, "amina@x.ng", cfg, box))
         off = with_submissions(cfg, enabled=False)
         assert any("switched off" in r for r in _refusal(s, art, "amina@x.ng", off, box))
         assert any("PM_TOKEN_KEY" in r for r in _refusal(s, art, "amina@x.ng", on, None))
@@ -282,7 +511,9 @@ def test_unapproved_or_failing_qa_is_not_sent(
         art = s.get(Article, world["article"])
         assert art is not None
         with_token(s, "amina@x.ng", TOKEN, box, backend, on)
-        assert _refusal(s, art, "amina@x.ng", on, box) == ["only approved articles can be sent"]
+        assert _refusal(s, art, "amina@x.ng", on, box) == [
+            "only approved articles can be published"
+        ]
         art = approved(s, world, on)
         art.body_markdown += " Sadly."  # tampered after approval
         assert any("fails QA" in r for r in _refusal(s, art, "amina@x.ng", on, box))
@@ -300,24 +531,17 @@ def test_backend_refusal_is_audited_and_nothing_stored(
         with_token(s, "amina@x.ng", TOKEN, box, backend, on)
         backend.tokens[TOKEN].meter_ids.clear()  # backend narrowed the scope since
         with pytest.raises(AccessError, match="doesn't cover"):
-            submissions.send(
-                s,
-                art,
-                actor=user(s, "amina@x.ng"),
-                cfg=on,
-                box=box,
-                client_for=factory_for(backend, on),
-                now=NOW,
-            )
+            publish(s, art, "amina@x.ng", on, box, backend)
         assert s.scalars(select(PtSubmission)).first() is None
-        failed = s.scalars(select(AuditLog).where(AuditLog.action == "pt_submission.failed")).one()
+        assert art.state == "approved"
+        failed = s.scalars(select(AuditLog).where(AuditLog.action == "pt_update.failed")).one()
         assert failed.after is not None and failed.after["status"] == 403
 
 
 # ----------------------------------------------------------------------------- polling
 
 
-def test_poll_reports_decisions(
+def test_poll_reports_an_editor_take_down(
     factory: sessionmaker[Session],  # noqa: F811
     world: dict[str, Any],  # noqa: F811
     on: AppConfig,
@@ -328,17 +552,38 @@ def test_poll_reports_decisions(
     with factory() as s:
         art = approved(s, world, on)
         with_token(s, "amina@x.ng", TOKEN, box, backend, on)
-        sub = submissions.send(
-            s, art, actor=user(s, "amina@x.ng"), cfg=on, box=box, client_for=make, now=NOW
-        )
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
         res = submissions.poll(s, on, box=box, client_for=make, now=NOW)
         assert res.checked == 1 and res.changed == {}
-        backend.publish(sub.remote_id, update_id="upd-1", note="Looks good")
+        backend.editor_unpublish(sub.remote_id, note="Duplicate")
         res = submissions.poll(s, on, box=box, client_for=make, now=NOW)
-        assert sub.remote_state == "published" and sub.remote_update_id == "upd-1"
-        assert res.changed[METER_ID][0].startswith("Promise Tracker published:")
-        # nothing open any more
+        assert (sub.remote_state, sub.reviewer_note) == ("rejected", "Duplicate")
+        assert res.changed[METER_ID][0].startswith(
+            "Taken down from Promise Tracker by a Promise Tracker editor:"
+        )
+        # nothing live any more
         assert submissions.poll(s, on, box=box, client_for=make, now=NOW).checked == 0
+
+
+def test_poll_reports_an_editor_edit_once(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    make = factory_for(backend, on)
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
+        backend.editor_edit(sub.remote_id, status="stalled")
+        res = submissions.poll(s, on, box=box, client_for=make, now=NOW)
+        line = res.changed[METER_ID][0]
+        assert line.startswith("Edited on Promise Tracker by an editor:")
+        assert "\u2018Stalled\u2019" in line
+        assert sub.remote_edited_at is not None and sub.remote_state == "published"
+        assert submissions.poll(s, on, box=box, client_for=make, now=NOW).changed == {}
 
 
 def test_poll_without_a_live_token_records_why(
@@ -352,9 +597,7 @@ def test_poll_without_a_live_token_records_why(
     with factory() as s:
         art = approved(s, world, on)
         with_token(s, "amina@x.ng", TOKEN, box, backend, on)
-        sub = submissions.send(
-            s, art, actor=user(s, "amina@x.ng"), cfg=on, box=box, client_for=make, now=NOW
-        )
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
         submissions.remove_token(s, user(s, "amina@x.ng"), NOW)
         res = submissions.poll(s, on, box=box, client_for=make, now=NOW)
         assert res.checked == 0 and res.errors and sub.error
@@ -380,17 +623,13 @@ def test_daily_run_polls_and_tells_the_coordinator(
     with factory() as s:
         art = approved(s, world, on)
         with_token(s, "amina@x.ng", TOKEN, box, backend, on)
-        sub = submissions.send(
-            s, art, actor=user(s, "amina@x.ng"), cfg=on, box=box, client_for=make, now=NOW
-        )
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
         s.commit()
-        backend.reject(sub.remote_id, note="Needs a second source")
+        backend.editor_unpublish(sub.remote_id, note="Needs a second source")
         mailer = MemoryMailer()
         deps = PipelineDeps(
             api=cast(Any, None),
-            fetcher=cast(Any, None),
             llm=FakeLLM(),
-            sheets=None,
             mailer=mailer,
             admin_email="admin@x.ng",
             token_box=box,
@@ -402,4 +641,73 @@ def test_daily_run_polls_and_tells_the_coordinator(
         assert daily.report.stats["submissions"] == {"checked": 1, "changed": 1, "errors": 0}
         [(to, _subject, body)] = [m for m in mailer.sent if "to review" in m[1]]
         assert to == ["amina@x.ng"]
-        assert "SENT   Promise Tracker rejected:" in body and "Needs a second source" in body
+        assert "SENT   Taken down from Promise Tracker" in body and "Needs a second source" in body
+
+
+def test_our_published_update_is_never_a_house_style_example(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    from promise_monitor.house_style import house_examples
+
+    with factory() as s:
+        art = approved(s, world, on)
+        with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
+        # the next refresh sees our update (and a staff one) on the promise's timeline
+        idx = s.get(PromiseIndex, art.promise_id)
+        assert idx is not None
+        old = s.get(PromiseSnapshot, idx.latest_snapshot_id)
+        assert old is not None
+        words = " ".join(["word"] * 60)
+        mine = f"Ours {words}. This promise is rated, \u2018NOT YET RATED.\u2019"
+        staff = f"Staff {words}. This promise is rated, \u2018NOT YET RATED.\u2019"
+        updates = [
+            {"update_id": sub.remote_id, "text": mine, "created_at": "2026-11-27T09:00:00Z"},
+            {"update_id": "staff-1", "text": staff, "created_at": "2026-11-26T09:00:00Z"},
+        ]
+        snap = PromiseSnapshot(
+            promise_id=old.promise_id,
+            meter_id=old.meter_id,
+            run_id=old.run_id,
+            captured_at=NOW,
+            title=old.title,
+            status=old.status,
+            category=old.category,
+            content={**old.content, "updates": updates},
+            fingerprint="f",
+            content_hash="h",
+        )
+        s.add(snap)
+        s.flush()
+        idx.latest_snapshot_id = snap.snapshot_id
+        examples = house_examples(s, art.meter_id, 100)
+        assert any(e.startswith("Staff") for e in examples)
+        assert not any(e.startswith("Ours") for e in examples)
+
+
+def test_a_key_without_a_matching_email_cannot_publish_or_unpublish(
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    on: AppConfig,
+    box: TokenBox,
+    backend: FakeSubmissionBackend,
+) -> None:
+    """A key saved before the email check (or whose account email changed) is not trusted."""
+    with factory() as s:
+        art = approved(s, world, on)
+        tok = with_token(s, "amina@x.ng", TOKEN, box, backend, on)
+        assert tok.holder_email == "amina@x.ng"
+        tok.holder_email = None
+        assert any(
+            "isn't linked to your email" in r for r in _refusal(s, art, "amina@x.ng", on, box)
+        )
+        tok.holder_email = "amina@x.ng"
+        sub = publish(s, art, "amina@x.ng", on, box, backend)
+        tok.holder_email = None
+        why = submissions.unpublish_blockers(s, art, user(s, "amina@x.ng"), on, NOW)
+        assert any("isn't linked to your email" in r for r in why)
+        assert sub.remote_state == "published"

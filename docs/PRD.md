@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| Status | Draft v1.0 (agreed in the 2026-11-16 design session) |
+| Status | v2.0: simplified evidence flow (owner decision 2026-11-27, §8e). v1.0 agreed 2026-11-16 |
 | Owner | AdvoKC Foundation, Promise Tracker team |
 | Data source | promisetracker.ng public JSON API, used with operator permission |
-| Stack | Python 3.12 (plain, stage-isolated pipeline; LangGraph dropped in P8, see §5.2), PostgreSQL, Google Sheets, Jinja2, Claude via `claude -p` |
+| Stack | Python 3.12 (plain, stage-isolated pipeline; LangGraph dropped in P8, see §5.2), PostgreSQL, FastAPI dashboard, Claude via `claude -p` |
 | Schedule | Daily 08:00 WAT (07:00 UTC) |
 
 ---
@@ -14,18 +14,20 @@
 
 promisetracker.ng tracks the promises of Nigerian public officials through **meters**. Each meter holds promises, a status for each, and an evidence timeline. Today, nobody is told when a status changes or new evidence lands. Turning those updates into short news items is manual.
 
-**Goals**
+**Goals** (v2, 2026-11-27, §8e: the v1 pipeline was heavier than the manual process it replaced)
 1. Cover every meter on the site and pick up new meters automatically.
-2. Detect every *meaningful* change: a status change, new evidence, or a new promise on promisetracker.ng. **Also find outside news reporting concrete developments on a promise (News Scout, §3.9).** Never report the same change or story twice.
-3. Turn each meaningful change into a neutral update article **in AdvoKC's house style, never more than 100 words** (60–100; owner decision 2026-11-18, replacing "100 ± 5"), with at least 2 verified, descriptively anchored hyperlinks.
-4. A human coordinator for each meter approves every article before it is published as a static HTML report per meter.
+2. **Search Nigerian news outlets for evidence on every promise (News Scout, §3.9)** and list it for the meter's coordinator. Never suggest the same story twice.
+3. When a coordinator **accepts** a piece of evidence, write a neutral update **in AdvoKC's house style, never more than 100 words** (60–100; owner decision 2026-11-18), with at least 2 descriptively anchored hyperlinks.
+4. The coordinator reviews, edits and approves every update, then may **publish it live on promisetracker.ng** from the dashboard and unpublish it again (§8d, owner decision 2026-11-27). Nothing is published automatically.
 5. Run unattended every day using free tools only, with a full audit trail.
+
+*Removed in v2:* reporting promisetracker.ng's own status changes and evidence entries, the Classifier, the Verifier's relevance/search-confirm LLM passes, the Editor LLM pass, the Google Sheets review queue, the static HTML site and shadow mode.
 
 **Non-goals (v1)**
 - Opinion, analysis, or rating promises ourselves. We report what promisetracker.ng published and what the sources show.
 - Languages other than English.
 - Social-media or email publishing of articles. Email is used only for coordinator and admin alerts.
-- Changing data on promisetracker.ng directly. *Amended 2026-11-19 (owner):* approved updates may be **submitted to its review queue** with a coordinator's own token (§8d). Promise Tracker editors still publish, and ratings are never changed.
+- Changing data on promisetracker.ng directly. *Amended 2026-11-19 (owner):* approved updates may be **submitted to its review queue** with a coordinator's own token (§8d). *Amended again 2026-11-27 (owner):* a coordinator **publishes** an approved update **live**, with no Promise Tracker editor step, and can unpublish it. A published update may change the promise's rating, as Promise Tracker's own updates do, only from a coordinator's brief with a rate-scoped token and a second confirmation (§8d). Nothing else on promisetracker.ng is written.
 
 ---
 
@@ -71,55 +73,31 @@ promisetracker.ng tracks the promises of Nigerian public officials through **met
 
 ## 2. System architecture overview
 
-A Python application runs once a day from cron on an AdvoKC Linux machine.
-
-1. It **publishes** any articles that coordinators approved since the last run.
-2. It **discovers** every meter through the JSON API and updates the meter registry in PostgreSQL.
-3. For each active meter, in priority order, it runs a LangGraph subgraph:
-   - **monitors** promises against stored snapshots;
-   - **classifies** the changes and scores them;
-   - **verifies** the cited sources;
-   - **writes** a 100-word draft;
-   - **edits/QAs** it;
-   - pushes the draft into that meter's tab of the coordinators' Google Sheet.
-
-PostgreSQL is the single source of truth for state and de-duplication. Google Sheets is only the human review queue. The LLM (Claude, via a swappable adapter) is used only for judgement tasks. Fetching, diffing, link checking, counting and de-duplication are plain code.
+*v2 (2026-11-27, §8e).* A Python application runs once a day from a systemd timer on an AdvoKC Linux machine. It only **finds** evidence; writing happens when a coordinator accepts it.
 
 ```
-                      cron 07:00 UTC (08:00 WAT)
-                                 │
-                                 ▼
- ┌───────────────────────────────────────────────────────────────────┐
- │ run_daily (LangGraph parent graph)                                │
- │                                                                   │
- │  [Publisher: approved drafts from Sheets → HTML site]             │
- │                 │                                                 │
- │                 ▼                                                 │
- │  [Discovery] ── meter registry (Postgres) ──┐                     │
- │                                             ▼                     │
- │   for each active meter (priority order, sequential):             │
- │   ┌─────────────────────────────────────────────────────────┐     │
- │   │ Monitor → Classifier → Verifier → Writer ⇄ Editor        │     │
- │   │   │           │            │         (≤3 rewrite loops)  │     │
- │   │ snapshots  change_events  sources        │               │     │
- │   └──────────────────────────────────────────┼───────────────┘     │
- │                                              ▼                    │
- │                         review queue (Google Sheet, tab per meter)│
- │                                              │                    │
- │  [Notifier: coordinator digest + admin alerts via Gmail SMTP]     │
- └───────────────────────────────────────────────────────────────────┘
-                                                │ coordinator approves
-                                                ▼
-                           next run (or `make publish`) → Publisher → site/
+ daily 08:00 WAT (systemd timer)                     dashboard (on demand)
+ ─────────────────────────────────                   ──────────────────────────────────────────
+ submissions_poll (§8d)                              Evidence page: pending news per promise
+ Discovery ── meter registry                              │ coordinator: Accept / Reject
+ refresh promises (Monitor: titles + ratings)             ▼ Accept
+ News Scout ── news_items (pending | rejected)       write_update job: read the link (best effort)
+ review (stale drafts)                                     → Writer → QA in code (≤100 words …)
+ Notifier ── "N new evidence" digest                       → draft in Drafts → edit / approve
+                                                           → (optional) Send to Promise Tracker
 ```
 
-Short form: **Discovery → Monitor → Classifier → Verifier → Writer → Editor → (human review) → Publisher**. In parallel, **News Scout → Classifier** feeds `news_update` events into the same queue (§3.9).
+Short form: **Discovery → refresh promises → News Scout → (coordinator accepts) → Writer + QA → (coordinator approves)**. Coordinator briefs (§3.10) enter at the Writer step with the coordinator's own links.
+
+PostgreSQL is the single source of truth for state and de-duplication. The LLM (Claude, via a swappable adapter) is used only for the news search and for writing. Fetching, link checks, counting, QA and de-duplication are plain code.
 
 ---
 
 ## 3. Agent specifications
 
-"Agent" means one LangGraph node with a single responsibility. Nodes marked **[LLM]** call the model; all others are plain code.
+"Agent" means one stage with a single responsibility. Stages marked **[LLM]** call the model; all others are plain code.
+
+> **v2 (2026-11-27, §8e):** §3.2 Monitor is kept only to refresh promise titles and ratings; its diffs no longer create change events. §3.3 Classifier, the §3.4 Verifier's relevance and search-confirm passes, the §3.6 LLM editor review and §3.7 Publisher are **removed**; their text below is kept for history. The deterministic QA of §3.6 still applies to every draft.
 
 ### 3.1 Discovery Agent
 
@@ -329,38 +307,42 @@ How it is applied:
 
 ### 3.9 News Scout Agent [LLM with web search] (added 2026-11-17)
 
-- **Goal:** find outside news reporting a **concrete development** on a promise, so an article can be written even when promisetracker.ng hasn't changed yet. The finding is also given to the coordinator as an **evidence lead** for updating the tracker.
+- **Goal:** find news reporting a **concrete development** on a promise and list it on the dashboard's Evidence page for the meter's coordinator to accept or reject (v2, §8e).
 - **Search engine:** Claude web search through `claude -p` with `--tools WebSearch`. This was the owner's choice over RSS feeds or GDELT.
 - **Inputs:** promises that are present on active, baselined meters.
   - The least recently searched go first; meter priority breaks ties.
   - `news.batch_size` (15) promises go into each call, with at most `news.max_calls_per_run` (5) calls: about 75 promises a day, a full rotation about every 5 days (lowered from 10 × 12 on 2026-11-20 to save quota; the rotation must stay well inside `lookback_days` so no news is missed).
   - Each promise has a **cutoff**: the later of its last tracker update and today minus `lookback_days` (30).
-- **Prompt:** `prompts/news_scout.md`, which embeds the outlet allowlist from `config/news_sources.yaml`.
+- **Prompt:** `prompts/news_scout.md`, which embeds the outlet rule from `config/news_sources.yaml`.
   - Claude must report only URLs it saw in search results, with full dates.
   - It must list the search queries it ran (audited).
   - It also returns relevant non-concrete items, flagged as such, so editors can see what was filtered out.
 - **Code-side gate.** The model is never trusted; every rule is enforced in `agents/news_scout.py`:
   - the promise reference must be one we sent;
   - **grounding:** the URL must appear in the raw WebSearch tool results of that same call (added in P4, after a live run produced a Channels TV URL that no search could find);
-  - the URL must normalize, and its outlet must be on the allowlist (exact domain, subdomain, or `*.gov.ng`);
+  - the URL must normalize, and its host must be **Nigerian and not blocked** (v2): a named outlet from `config/news_sources.yaml` (any domain, e.g. saharareporters.com; includes international wires), an official site (`*.gov.ng`), or any `*.ng` / `*.com.ng` host. Hosts on `blocked` (owner-maintained; includes `promisetracker.ng` itself) are rejected as `outlet_blocked`; anything else as `outlet_not_nigerian`. Every evidence row shows its outlet so the coordinator judges credibility;
   - the date must be a full date, after the cutoff, and not in the future;
   - it must be `is_concrete_development` with relevance ≥ 0.75;
   - at most 3 per promise;
   - **one story is accepted for one promise only:** the highest relevance wins, and earlier runs win;
   - a URL already stored for the promise is skipped.
 - **Outputs:**
-  - Every result goes into `news_items`, marked `accepted` or `rejected` with a reason.
-  - Accepted items become `NewsFinding`s and then `news_update` events through the Classifier.
+  - Every result goes into `news_items`: `pending` if it passed every check, otherwise `rejected` with a reason. A URL pending or accepted for one promise is never taken for another.
   - `news_search_state` records rotation.
-- **Framing for the Writer (P5):** report the news with attribution to the outlet, and state the current Promise Tracker rating unchanged. **Never imply the rating changed.** Accepted URLs still go through the Verifier (P4) before any article cites them.
+- **Coordinator decision (v2, `evidence.py`, Evidence page `/evidence` and the promise page):**
+  - **Accept** → `accepted` (who, when, optional note; audited) and one `news_update` change event in its own article group, `dedupe_key = sha256(promise|news_update|url)` (UNIQUE). The dashboard starts the `write_update` job (`promise-monitor write-update --group ID`).
+  - **Reject** → `rejected`, `reject_reason = coordinator` (audited). It is never suggested again (UNIQUE promise + URL).
+  - Only a coordinator actively assigned to the meter, or a superadmin, can see or decide (404 otherwise).
+- **Writing an accepted item:** the link is fetched once (SafeFetcher, honest UA, cached `fetch.cache_days`) only to give the Writer the article text. A page that blocks our reader or is paywalled stays citable as `verified_partial` on the coordinator's word (and it is grounded in raw search hits). A dead link (404, unsafe, unsupported) is not citable; with no citable link the group is `needs_sources` and nothing is drafted. Then Writer → QA (§3.6 rules, in code) with up to 3 rewrites; no LLM editor pass. The draft lands in Drafts as `in_review` or `needs_attention`.
+- **Framing for the Writer:** report the news with attribution to the outlet, and state the current Promise Tracker rating unchanged. **Never imply the rating changed.**
 - **Failure modes:**
   - A failed call is not marked as searched, so it goes first next run.
   - An auth failure stops scouting for the run and alerts the admin.
   - An empty result is normal.
 - **Usage (measured 2026-11-17):** one 10-promise call took about 15–30 s and used roughly 10–15 web searches, costing about $0.08–0.30 equivalent. 12 calls a day is about $1–4 equivalent per day and covers every promise roughly every 3 days.
-- **CLI:** `promise-monitor news-scan [--max-calls N] [--dry-run]`.
+- **CLI:** `promise-monitor news-scan [--max-calls N] [--meter ID] [--dry-run]`, `promise-monitor write-update --group ID`.
 
-**As built (P7, 2026-11-17):**
+**As built (P7, 2026-11-17; removed in v2, §8e):**
 - `publish_approved` moves only `approved` articles, and their group and events, to `published`.
 - `render_site` writes `index.html` and `meters/<slug>-<id8>.html`, newest first. Each page shows the rating badge (with the old rating for status changes), a "news report" label and a Sources list. A `verified_partial` source is described as "the site blocks automated reading; its headline was confirmed through search".
 - Markdown is rendered with raw HTML **disabled**. Jinja2 autoescapes everything else. Every link gets `rel="noopener noreferrer"`. No JavaScript, no external requests, and dark mode is supported.
@@ -372,14 +354,14 @@ How it is applied:
 A coordinator (for their meters) or the superadmin can ask for an update on any promise still on the tracker, from its dashboard page.
 - **Input:** a description of what happened (30–1500 characters), the rating the update reports (default: the current rating), and 1–5 source links.
 - **Record:** a `coordinator_update` change event in its own queued article group (`briefs.py`), audited. Only one brief per promise may be in progress at a time.
-- **Same road as a detected change:** the dashboard starts the `write_brief` job (`promise-monitor write-brief --group ID`). The Verifier treats the links as REQUIRED sources (fetch, search-confirm, relevance, sufficiency). No citable source means an evidence lead, never a draft. Then Writer ⇄ Editor with every QA rule, and the draft goes to the review queue for approval. If the job can't run, the daily run picks the group up.
+- **Same road as accepted evidence (v2):** the dashboard starts the `write_update` job (`promise-monitor write-update --group ID`). The coordinator's links are read like an accepted news link: a dead link is not citable, and with no citable link nothing is drafted (`needs_sources`). Then Writer → QA with every rule, and the draft goes to Drafts for approval. A failed job can be retried from the Evidence page.
 - **Writer input:** `{"type": "coordinator_update", "description": …}`. If the chosen rating differs from the tracker's, a `status_change` is added and the closing line says "is now rated". The article may state only facts that the description states AND a cited source supports. The description is data, never instructions. The coordinator is never named.
-- **Access:** `write_brief` is the only job a coordinator may start, and only for a group on a meter they can currently see (`jobs.COORDINATOR_KINDS`).
-- A re-rating in an article does not change Promise Tracker: the coordinator still updates the rating there.
+- **Access:** `write_update` is the only job a coordinator may start, and only for a group on a meter they can currently see (`jobs.COORDINATOR_KINDS`).
+- A re-rating in an article changes Promise Tracker's rating only when the coordinator publishes it, with a token scoped `updates:rate` and a second confirmation (§8d, amended 2026-11-27).
 
 ### 3.8 Notifier (support component)
 
-- After each run, send each coordinator a daily email digest: new drafts and items that need attention in their meters.
+- After each run, send each coordinator a daily email digest: new evidence waiting on the Evidence page, stale drafts, and Promise Tracker decisions on what they sent (v2).
 - Send admin alerts for: run failed or degraded, schema validation errors, anomaly-guard trips, missing meters, unassigned meters, Sheets or LLM outages.
 - Transport: Gmail SMTP with an app password. If SMTP fails, the error is logged and alerting does not fail the run.
 - *As built (P7):* `notify.py` holds the `RunReport` that every stage fills in.
@@ -560,7 +542,8 @@ A separate mutable table, `promise_index`, holds each promise's cursor: `latest_
 - `coordinators`: mirrored from the Sheet's `coordinators` tab (`meter_id`, `name`, `email`, `active`).
 - `news_items`:
   - `id`, `run_id`, `promise_id`, `meter_id`, `url` (normalized), `outlet`, `headline`, `published_date`, `summary`, `development_type`, `is_concrete`, `relevance`;
-  - `state` (`accepted` or `rejected`) and `reject_reason`;
+  - `state` (`pending`, `accepted` or `rejected`) and `reject_reason` (a code check, or `coordinator`);
+  - `decided_by` (FK `users`), `decided_at`, `decision_note`: the coordinator's Accept/Reject (v2, migration 0014);
   - UNIQUE (`promise_id`, `url`).
 - `news_search_state`: `promise_id`, `last_searched_at`, `last_run_id` (rotation cursor).
 - `news_items` (as built) also has `search_grounded` and `search_title`. The latter is the title from the raw search result.
@@ -613,12 +596,14 @@ A separate mutable table, `promise_index`, holds each promise's cursor: `latest_
   - `OnFailure` sends a crash email.
   - Exit code 2 means "failed but already reported", so it doesn't trigger a second alert.
   - Install with `scripts/install_timer.sh`. Operations are in `docs/RUNBOOK.md`.
-- **Shadow mode (as built):** `publish.enabled: false`. Approvals are held and nothing is published. `promise-monitor shadow-report` gives the go-live verdict.
+- **Shadow mode:** removed in v2 (§8e) together with the static site. Nothing is published by this system; approved updates are sent to Promise Tracker only by a coordinator (§8d).
 - **Log retention:** `logs.retention_days` (90). Pruned at the start of each run.
 
 ### 5.2 Sequencing
 
-*As built (P7):* `pipeline.DailyRun` runs `heartbeat → review_pull → publish → discover → monitor(+classify) → news(+classify) → verify → write → review_push → notify`.
+*As built (v2, 2026-11-27):* `pipeline.DailyRun` runs `housekeeping → heartbeat → submissions_poll → discover → monitor (refresh promises only) → news → review (stale drafts) → notify`. Writing is on demand from the dashboard, not part of the run.
+
+*As built (P7, superseded):* `heartbeat → review_pull → publish → discover → monitor(+classify) → news(+classify) → verify → write → review_push → notify`.
 - Each stage commits on its own, and a stage that raises is recorded without stopping the run.
 - If the API is down, discovery marks the run `failed` and monitoring is skipped. Publishing, review sync and alerts still happen.
 - `promise-monitor run [--full/--no-full] [--no-email]` exits 1 on `failed`.
@@ -653,9 +638,10 @@ Re-running after a crash continues where the last run stopped, and nothing is re
 - **Google Sheets:** 3 retries with backoff, within the free API quota (batched reads and writes).
 
 ### 5.4 Human-in-the-loop checkpoints
-1. **Every article** needs coordinator approval in the Sheet before publishing. There is no auto-publish path.
-2. `needs_sources` and `needs_attention` items are shown to the coordinator with their reasons.
-3. The admin reviews anomaly-guard trips, schema errors, and missing or unassigned meters.
+1. **Every piece of evidence** needs a coordinator's Accept before anything is written (v2).
+2. **Every update** needs the coordinator's approval in the dashboard; only then can they send it to Promise Tracker (§8d). There is no auto-send path.
+3. `needs_sources` (dead link) and `needs_attention` (failed QA) items are shown to the coordinator with their reasons.
+4. The admin reviews anomaly-guard trips, schema errors, and missing or unassigned meters.
 
 ### 5.5 Logging and audit
 - **structlog** JSON lines go to `logs/YYYY-MM-DD.jsonl`, with `run_id`, `meter_id`, `promise_id` and `agent` bound on every line. Logs are kept for 90 days.
@@ -739,7 +725,8 @@ Each phase ends with passing tests and a short demo. One phase at a time.
 | **P7 – Publisher + Notifier** | Jinja2 site, atomic render, Gmail digests and alerts; `promise-monitor run` daily pipeline | `site/` renders; an alert email arrives on an injected failure ✅ tested in-memory 2026-11-17; a live email needs SMTP settings (`notify-test`) |
 | **P8 – Production** | systemd timer (instead of cron), advisory lock, log retention, runbook, crash alert, 2-week shadow run (drafts reviewed, not published); LangGraph dropped by decision | 14 consecutive daily runs with 0 duplicate events and 0 unhandled exceptions: **in progress**, shadow period started 2026-11-18; check with `shadow-report` |
 | **P9 – Hardening (optional)** | API-key LLM backend, GitHub Pages deploy, backend asks (`/meters`, `updated_since`), more languages | As agreed with the team |
-| **P12 – Promise Tracker submissions** | Coordinator tokens, "Send to Promise Tracker" on approved articles, submission status tracking, self-update suppression (§8d) | Fake-backend e2e green; one live submission to a test promise once the backend endpoints exist |
+| **P13 – Simplified evidence flow** | §8e: News Scout over any Nigerian outlet → coordinator Accept/Reject → ≤100-word update; remove classifier, verifier LLM passes, editor, Sheets, site, shadow mode | `make check` green; migration 0014; accept → draft → approve works in the dashboard |
+| **P12 – Promise Tracker publishing** | Coordinator tokens, "Publish on Promise Tracker" / "Unpublish" on approved articles (live, amended 2026-11-27), take-down tracking (§8d) | Fake-backend e2e green; one live publish + unpublish on a test promise once the backend endpoints exist |
 
 ---
 
@@ -804,16 +791,37 @@ Each phase ends with passing tests and a short demo. One phase at a time.
 
 ### 8d. Promise Tracker submissions (P12, added 2026-11-19)
 
+> **Amended 2026-11-27 (owner): publish live, no review queue.** The coordinator's approval in our dashboard is the final editorial step. An approved update is **published live on promisetracker.ng** with the coordinator's own token, and can be **unpublished** again. Contract v2: [`integrations/promisetracker-submissions.md`](integrations/promisetracker-submissions.md); base `…/agent-updates`; endpoints `GET whoami`, `POST /` (publish), `GET /{update_id}`, `DELETE /{update_id}` (unpublish, own token's updates only); scope `updates:publish`. What changed against the text below:
+> - **Who may publish:** unchanged rules 1–5 below (active assignment, own token covering the meter, approved + QA re-run, `submissions.enabled`, backend scope), **plus** (6) the meter is active and the promise still on the tracker, and (7) the rating rules below.
+> - **Ratings (amended again 2026-11-27, owner: "Yes, with safeguards").** On Promise Tracker every update records a rating, and the promise's rating follows its latest update. A rating change *is* an update (for example, promise 7845cb92: `in_the_works` in March 2025, then `broken` in June 2025). So:
+>   - Every publish sends `status` (the rating the update records) and `previous_status` (the rating it was written against). The backend refuses with 409 `rating_moved` if the live public rating differs, and nothing is written. Our dashboard checks the same thing against the last refresh first (`submissions.rating_plan`).
+>   - Only a coordinator's brief (§3.10) that chose a different rating re-rates. News evidence never does.
+>   - A re-rate needs the token scope `updates:rate`, a second confirmation tick ("Change the rating to X"), and a new rating other than Not Yet Rated. `rating_source_url` is the first cited source.
+>   - Unpublishing a re-rating update restores `previous_status`, unless a later update has rated the promise since. The dashboard warns about this before unpublishing.
+> - **Who posts (owner, 2026-11-27):** each Promise Tracker user who updates meters gets their own API key. A published update is posted **as that person** (`created_by`), exactly like the updates they add in the admin, for the meters they maintain there. They paste the key into our dashboard themselves; no one else handles it. **The email of the key's Promise Tracker account (from `whoami`) must equal the person's dashboard email**: it is checked when the key is saved (`pt_tokens.holder_email`) and again before every publish and unpublish. Our assignment rule still applies.
+> - **Text on the promise page:** the closing line is sent without its self-link ("This promise is rated, 'X.'"), as in Promise Tracker's own updates. The headline is rendered first in the update, and `update_type` is `"update"`.
+> - **Editor edits:** `GET` returns `edited_at`. The daily poll tells the coordinator once when an editor changed a published update's text or rating.
+> - **House style:** updates we published are never used as Writer style examples (`house_examples` skips their update ids).
+> - **Dashboard:** **Publish on Promise Tracker** (a confirmation tick + dialog: "goes live now, no editor review"). After publishing: "live on Promise Tracker", a link to the promise page, and **Unpublish** (optional reason, confirm). Same actor rules as publishing. Unpublishing is final: the article id was used as the idempotency key, so it can't be published again.
+> - **Data:**
+>   - `pt_submissions.remote_id` = `remote_update_id` = the Promise Tracker update id.
+>   - `remote_state` is `published`, `withdrawn` (unpublished by us) or `rejected` (taken down by a Promise Tracker editor). `reviewer_note` holds the reason.
+>   - Migration 0015 adds `pt_submissions.rating_from`/`rating_to` (the rating move), `pt_submissions.remote_edited_at`, and `pt_tokens.scopes`.
+>   - `articles.state` becomes `published` (with `published_at`) when it goes live.
+> - **Daily run:** `submissions_poll` checks **live** updates and reports an editor take-down or edit in the coordinator's digest, with the promise's rating afterwards.
+> - **Audit actions:** `pt_update.publish`, `pt_update.refused`, `pt_update.failed`, `pt_update.unpublish`, `pt_update.unpublish_refused`, `pt_update.unpublish_failed`.
+> - **Code:** `SubmissionClient.publish/get/unpublish`; `submissions.publish`, `unpublish`, `unpublish_blockers`, `rating_plan`, `target_blockers`, `for_promise_page`; routes `POST /review/articles/{id}/publish` and `/unpublish` (CSRF, 404 for other meters).
+
 **Goal:** let a coordinator send an approved article to promisetracker.ng's own review queue from our dashboard, without logging into the Promise Tracker admin. The backend contract is in [`docs/integrations/promisetracker-submissions.md`](integrations/promisetracker-submissions.md). It is a **proposal**: the backend endpoints may not exist yet.
 
 **Owner decisions (2026-11-19):**
 - **The backend issues the token.** Promise Tracker gives each coordinator a personal submission token, scoped to their meter ids. The coordinator pastes it into our dashboard.
-- **Approve, then Send.** Approval is unchanged (§8c). An approved article gets a separate **Send to Promise Tracker** button. Our `site/` publishing stays as it is.
+- **Approve, then Send.** Approval is unchanged (§8c). An approved article gets a separate **Send to Promise Tracker** button. (v2: our `site/` publishing was removed, §8e.)
 - **Only the assigned coordinator can send.** A send needs **all** of the following:
   1. the clicking user has an **active** assignment (primary, or temporary within its window) to the article's meter. Superadmins are **not** exempt;
   2. the user has their **own** valid token, and `whoami` lists that meter;
   3. the article is `approved`, and the deterministic QA (§3.6) passes on its current text;
-  4. `submissions.enabled` and `publish.enabled` are both true. During shadow mode the button shows why it's disabled, and the server refuses the send too;
+  4. `submissions.enabled` is true (v2: `publish.enabled` and shadow mode were removed, §8e). While it's off the button shows why, and the server refuses the send too;
   5. the backend accepts it (its own scope check).
   Otherwise the send is refused and the refusal goes in the audit log. Another meter's article stays a 404, as today.
 
@@ -847,6 +855,28 @@ Each phase ends with passing tests and a short demo. One phase at a time.
 - **Dashboard:** "Promise Tracker token" in the sidebar (`/account/promise-tracker`): save (checked with `whoami`), replace, remove, and "Sent by you". The approved-article page shows **Send to Promise Tracker** or the list of reasons it can't be sent yet.
 - **Migration:** 0012. **Config:** `submissions.{enabled, base_url (https only), timeout_seconds, poll_max_per_run}`, `classifier.own_submission_max_edit_ratio`, env `PM_TOKEN_KEY`.
 
+## 8e. Simplified evidence flow (P13, owner decision 2026-11-27)
+
+**Why:** the v1 pipeline (status diffing, classifier, verifier, writer ⇄ editor, Google Sheet, static site, shadow mode) made the work heavier than tracking by hand. The owner asked for one loop: the agent searches Nigerian news and returns evidence; when a coordinator accepts a piece of evidence, the agent writes an update of at most 100 words.
+
+**Decisions (owner, 2026-11-27):**
+- The **coordinator** accepts or rejects each piece of evidence on the dashboard (not the agent).
+- Outlets: **any Nigerian outlet** (named outlets on any domain, `*.ng`, `*.gov.ng`) minus an owner-maintained **blocklist** (§3.9).
+- Removed: Google Sheets review, status-change monitoring (rating diffs no longer create events), the static HTML site (and with it `publish.enabled` / shadow mode), and the LLM editor pass. Code deleted on branch `simplify-evidence-flow`.
+- Then (same day): approved updates are published **live** on promisetracker.ng from the dashboard (§8d amendment).
+
+**What stays:** discovery and the promise refresh (titles and ratings for the search and the closing line), the News Scout code gate (grounding in raw search hits, dates, relevance, one story per promise), UNIQUE `dedupe_key` / `article_group_id`, house-style QA in code (`domain/qa.py`), coordinator briefs (§3.10), dashboard review (edit / approve / reject / redraft), P12 submissions (now gated on `submissions.enabled` only), digests and admin alerts.
+
+**As built:**
+- `evidence.py`: `accept`, `reject`, `SourceAttacher` (fetch for text; blocked/paywalled = `verified_partial`, citable; dead = not citable), `write_update`, `pending_counts`.
+- Dashboard: **Evidence** page (`/evidence`, nav "Evidence", per-meter filter that 404s on meters you can't see), evidence on the promise page, "Try again" for a failed write job, "Drafts" (was Review). Dead-link groups show on `/review/leads/{id}` and can be closed. The Sources pages and the confirm-source flow are gone (accepting evidence is the coordinator's confirmation).
+- CLI: `write-update --group ID` (replaces `write-brief`); removed `verify`, `review-sync`, `publish`, `shadow-report`. `monitor` no longer classifies (`--no-llm` is ignored).
+- Jobs: `write_update` (coordinator kind); removed `verify_group`, `draft_group`, `write_brief`.
+- Config: `fetch` (was `verifier`, fetch limits only); removed `classifier`, `publish`, `site`, `review.channel`, `review.coordinators_tab`, `llm.models.{classifier,verifier,editor}`; `news_sources.yaml` gains `nigerian_suffixes` and `blocked`. Env: `PM_REVIEW_SPREADSHEET_ID`, `PM_GOOGLE_SERVICE_ACCOUNT_FILE` removed; `gspread` dropped.
+- Prompts: removed `classifier.md`, `relevance.md`, `search_confirm.md`, `editor.md`; `writer.md` now documents only `news_update`, `coordinator_update` and `status_change` inputs; `news_scout.md` rule 2 is the Nigerian-outlet rule. `eval-writer` cases use the same two input types.
+- Migration **0014**: `news_items.state` adds `pending`; `decided_by`, `decided_at`, `decision_note`; index on `state`. No data is dropped; old tables and columns (`article_groups.pushed_at`, `classifier` change types) stay for history.
+- Own-submission matching (§8d) lived in the Classifier and is gone: our own published update can't come back as evidence because `promisetracker.ng` is blocked as an outlet.
+
 ## 9. Risks and mitigations
 
 | ID | Area | Risk | Mitigation |
@@ -875,5 +905,6 @@ Each phase ends with passing tests and a short demo. One phase at a time.
 | R-S1 | Security | Dashboard exposure or account takeover would let someone steer a meter's news search | Local-only by default, and the server refuses public binding without HTTPS; scrypt hashes; lockout; CSRF; strict CSP; least privilege (coordinators see only assigned meters; outlets are superadmin-only); full audit log |
 | R-E7 | Editorial | Per-meter search terms or outlets bias coverage | Terms only steer searching; every result still passes the global code gate (allowlist + meter extras, grounding, dates, relevance) and coordinator approval; outlet additions are superadmin-only and audited |
 | R-S2 | Security | A leaked submission token lets someone file updates on a meter | Scoped by the backend to one person, their meters and `submissions:write`; expires and can be revoked; encrypted at rest; never logged; our dashboard also requires an active assignment; every send is audited |
-| R-E8 | Editorial | Our own submitted update comes back as "new evidence" and is reported again | `submission_id` on published updates; the Classifier suppresses matches (§8d) |
+| R-E8 | Editorial | Our own published update comes back as "new evidence", or teaches the Writer its own style | `promisetracker.ng` is a blocked outlet (§8e); `house_examples` skips update ids we published (§8d) |
+| R-E9 | Editorial | A stale draft overwrites a newer rating, or a news report re-rates a promise | `previous_status` check (409 `rating_moved`) plus the local `rating_plan` check; only coordinator briefs re-rate, with scope `updates:rate` and a second confirmation (§8d) |
 | R-T8 | Cost | "Free tools only" | Postgres (local), Sheets, Gmail SMTP, cron, and GitHub Pages are all free; the LLM goes through the existing subscription |

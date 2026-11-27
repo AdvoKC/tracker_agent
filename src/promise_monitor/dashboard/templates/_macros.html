@@ -5,6 +5,7 @@
   'meters': '<path d="M12 14l4-4"/><path d="M3.3 19a10 10 0 1 1 17.4 0"/>',
   'updates': '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
   'searches': '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+  'evidence': '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 15l2 2 4-4"/>',
   'sources': '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
   'runs': '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   'jobs': '<polygon points="6 4 20 12 6 20 6 4"/>',
@@ -49,4 +50,24 @@
 {%- endmacro %}
 {% macro empty(message, ic='check') -%}
 <div class="empty">{{ icon(ic, 'i lg') }}<p>{{ message }}</p></div>
+{%- endmacro %}
+{% macro evidence_item(n, csrf, back) -%}
+<article class="card evidence-item">
+  <div class="ev-head"><a href="{{ n.url }}" rel="noopener noreferrer" target="_blank">{{ n.headline }}</a> {{ icon('external') }}</div>
+  <div class="muted small">{{ n.outlet or 'unknown outlet' }} · published {{ n.published_date or '?' }} · relevance {{ '%.2f'|format(n.relevance) }}{% if n.development_type %} · {{ n.development_type|replace('_',' ') }}{% endif %}</div>
+  {% if n.search_title and n.search_title != n.headline %}<div class="muted small">Search result title: {{ n.search_title }}</div>{% endif %}
+  <p class="small">{{ n.summary }}</p>
+  <form method="post" action="/evidence/{{ n.id }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="back" value="{{ back }}">
+    <input type="text" name="note" maxlength="1000" placeholder="Note (optional)" aria-label="Note">
+    <button type="submit" name="action" value="accept">{{ icon('check', 'i sm') }}Accept &amp; write update</button>
+    <button type="submit" name="action" value="reject" class="ghost">Reject</button>
+  </form>
+</article>
+{%- endmacro %}
+{% macro live_state(s) -%}
+{%- set labels = {'published': ('published', 'live on Promise Tracker'), 'withdrawn': ('stale', 'unpublished'), 'rejected': ('rejected', 'taken down by Promise Tracker')} -%}
+{%- set cls, label = labels.get(s, ('queued', s|replace('_', ' '))) -%}
+<span class="pill st-{{ cls }}">{{ label }}</span>
 {%- endmacro %}

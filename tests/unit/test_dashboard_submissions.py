@@ -1,4 +1,4 @@
-"""P12 in the dashboard: token page, Send to Promise Tracker, guards (PRD §8d)."""
+"""P12 in the dashboard: token page, Publish / Unpublish on Promise Tracker, guards (PRD §8d)."""
 
 from __future__ import annotations
 
@@ -32,7 +32,10 @@ TOKEN = "ptsub_" + "d" * 40
 
 @pytest.fixture
 def backend(world: dict[str, Any]) -> FakeSubmissionBackend:  # noqa: F811
-    b = FakeSubmissionBackend(promise_meters={str(world["promise"]): str(METER_ID)})
+    b = FakeSubmissionBackend(
+        promise_meters={str(world["promise"]): str(METER_ID)},
+        ratings={str(world["promise"]): "not_yet_rated"},  # as in the seeded snapshot
+    )
     b.tokens[TOKEN] = FakeToken(meter_ids=[str(METER_ID)])
     return b
 
@@ -101,9 +104,9 @@ def test_token_page_saves_and_never_shows_the_token(
 ) -> None:
     login(live, "amina@x.ng")
     r = live.get("/account/promise-tracker")
-    assert r.status_code == 200 and "No token saved" in r.text
+    assert r.status_code == 200 and "No API key saved" in r.text
     r = save_token(live)
-    assert "Token saved" in r and TOKEN[-4:] in r and TOKEN not in r
+    assert "API key saved" in r and TOKEN[-4:] in r and TOKEN not in r
     assert "President" in r  # the meter the token covers
     with factory() as s:
         tok = s.scalars(select(PtToken)).one()
@@ -111,7 +114,7 @@ def test_token_page_saves_and_never_shows_the_token(
     assert "token check failed" in save_token(live, "ptsub_" + "x" * 40)
 
 
-def test_approve_then_send(
+def test_approve_publish_then_unpublish(
     live: TestClient,
     factory: sessionmaker[Session],  # noqa: F811
     world: dict[str, Any],  # noqa: F811
@@ -120,17 +123,28 @@ def test_approve_then_send(
     login(live, "amina@x.ng")
     path = f"/review/articles/{world['article']}"
     approve(live, factory, world["article"])
-    assert "add your Promise Tracker token first" in live.get(path).text
+    assert "add your Promise Tracker API key first" in live.get(path).text
     save_token(live)
     page = live.get(path).text
-    assert "Send to Promise Tracker" in page
-    r = live.post(f"{path}/send", data={"csrf": csrf(live, path)})
-    assert "Sent to Promise Tracker for review" in r.text and "pending review" in r.text
-    assert len(backend.submissions) == 1
-    r = live.post(f"{path}/send", data={"csrf": csrf(live, path)})
-    assert "already sent" in r.text and len(backend.submissions) == 1
+    assert "Publish on Promise Tracker" in page and "live on promisetracker.ng" in page
+    # the confirmation tick is required
+    r = live.post(f"{path}/publish", data={"csrf": csrf(live, path)})
+    assert "Tick the box" in r.text and not backend.updates
+    r = live.post(f"{path}/publish", data={"csrf": csrf(live, path), "confirm": "yes"})
+    assert "now live on Promise Tracker" in r.text and "live on Promise Tracker" in r.text
+    assert len(backend.updates) == 1
     with factory() as s:
-        assert s.scalars(select(PtSubmission)).one().article_id == world["article"]
+        sub = s.scalars(select(PtSubmission)).one()
+        art = s.get(Article, world["article"])
+        assert sub.article_id == world["article"] and art is not None
+        assert art.state == "published"
+    r = live.post(f"{path}/publish", data={"csrf": csrf(live, path), "confirm": "yes"})
+    assert "already published" in r.text and len(backend.updates) == 1
+    r = live.post(f"{path}/unpublish", data={"csrf": csrf(live, path), "note": "wrong figure"})
+    assert "Unpublished" in r.text
+    [upd] = backend.updates.values()
+    assert upd["state"] == "unpublished"
+    assert "Publish on Promise Tracker</button>" not in live.get(path).text  # final
 
 
 def test_other_meters_coordinator_gets_404(
@@ -138,12 +152,13 @@ def test_other_meters_coordinator_gets_404(
     world: dict[str, Any],  # noqa: F811
 ) -> None:
     login(live, "bayo@x.ng")
-    path = f"/review/articles/{world['article']}/send"
     token = csrf(live, "/account/promise-tracker")
-    assert live.post(path, data={"csrf": token}).status_code == 404
+    for action in ("publish", "unpublish"):
+        path = f"/review/articles/{world['article']}/{action}"
+        assert live.post(path, data={"csrf": token, "confirm": "yes"}).status_code == 404
 
 
-def test_superadmin_without_assignment_cannot_send(
+def test_superadmin_without_assignment_cannot_publish(
     live: TestClient,
     factory: sessionmaker[Session],  # noqa: F811
     world: dict[str, Any],  # noqa: F811
@@ -154,28 +169,28 @@ def test_superadmin_without_assignment_cannot_send(
     save_token(live)
     path = f"/review/articles/{world['article']}"
     page = live.get(path).text
-    assert "currently assigned" in page and 'action="' + path + '/send"' not in page
-    r = live.post(f"{path}/send", data={"csrf": csrf(live, path)})
-    assert "Not sent" in r.text and not backend.submissions
+    assert "currently assigned" in page and 'action="' + path + '/publish"' not in page
+    r = live.post(f"{path}/publish", data={"csrf": csrf(live, path), "confirm": "yes"})
+    assert "Not published" in r.text and not backend.updates
 
 
-def test_shadow_mode_refuses_and_keeps_the_audit_row(
+def test_switched_off_refuses_and_keeps_the_audit_row(
     factory: sessionmaker[Session],  # noqa: F811
     cfg: AppConfig,  # noqa: F811
     world: dict[str, Any],  # noqa: F811
     backend: FakeSubmissionBackend,
 ) -> None:
-    shadow = with_submissions(cfg, publish=False)
-    with make_client(factory, shadow, backend, token_key=Fernet.generate_key().decode()) as c:
+    off = with_submissions(cfg, enabled=False)
+    with make_client(factory, off, backend, token_key=Fernet.generate_key().decode()) as c:
         login(c, "amina@x.ng")
         approve(c, factory, world["article"])
         save_token(c)
         path = f"/review/articles/{world['article']}"
-        assert "shadow mode" in c.get(path).text
-        r = c.post(f"{path}/send", data={"csrf": csrf(c, path)})
-        assert "Not sent" in r.text and not backend.submissions
+        assert "switched off" in c.get(path).text
+        r = c.post(f"{path}/publish", data={"csrf": csrf(c, path), "confirm": "yes"})
+        assert "Not published" in r.text and not backend.updates
     with factory() as s:
-        assert s.scalars(select(AuditLog).where(AuditLog.action == "pt_submission.refused")).first()
+        assert s.scalars(select(AuditLog).where(AuditLog.action == "pt_update.refused")).first()
 
 
 def test_without_token_key_the_page_explains(
@@ -190,16 +205,49 @@ def test_without_token_key_the_page_explains(
         assert "PM_TOKEN_KEY" in r.text and 'name="token"' not in r.text
 
 
-def test_send_requires_csrf(
+def test_publish_requires_csrf(
     live: TestClient,
     world: dict[str, Any],  # noqa: F811
     backend: FakeSubmissionBackend,
 ) -> None:
     login(live, "amina@x.ng")
     r = live.post(
-        f"/review/articles/{world['article']}/send",
-        data={"csrf": "wrong"},
+        f"/review/articles/{world['article']}/publish",
+        data={"csrf": "wrong", "confirm": "yes"},
         follow_redirects=False,
     )
     assert r.status_code == 303 and "/login" in r.headers["location"]
-    assert not backend.submissions
+    assert not backend.updates
+
+
+def test_a_rerating_update_needs_the_second_tick_and_changes_the_rating(
+    live: TestClient,
+    factory: sessionmaker[Session],  # noqa: F811
+    world: dict[str, Any],  # noqa: F811
+    backend: FakeSubmissionBackend,
+) -> None:
+    from tests.unit.test_submissions import rerate
+
+    with factory() as s:
+        art = s.get(Article, world["article"])
+        assert art is not None
+        rerate(art, "kept", "Kept")
+        s.commit()
+    backend.tokens[TOKEN].scopes.append("updates:rate")
+    login(live, "amina@x.ng")
+    path = f"/review/articles/{world['article']}"
+    approve(live, factory, world["article"])
+    save_token(live)
+    page = live.get(path).text
+    assert "changes the promise's rating" in page and 'name="confirm_rating"' in page
+    r = live.post(f"{path}/publish", data={"csrf": csrf(live, path), "confirm": "yes"})
+    assert "confirm the rating change" in r.text and not backend.updates
+    r = live.post(
+        f"{path}/publish",
+        data={"csrf": csrf(live, path), "confirm": "yes", "confirm_rating": "yes"},
+    )
+    assert "now live on Promise Tracker" in r.text
+    assert backend.rating(str(world["promise"])) == "kept"
+    assert "Changed the promise's rating" in live.get(path).text
+    r = live.post(f"{path}/unpublish", data={"csrf": csrf(live, path)})
+    assert "The promise is now rated Not Yet Rated." in r.text

@@ -35,20 +35,6 @@ class Spec:
 
 
 EDITABLE: tuple[Spec, ...] = (
-    Spec(
-        "publish.enabled",
-        "Publishing on",
-        "bool",
-        "Off = shadow mode: approvals are held, nothing is published.",
-    ),
-    Spec(
-        "classifier.news_threshold",
-        "Article threshold",
-        "int",
-        "Score a change needs to become an article (status changes always do).",
-        0,
-        100,
-    ),
     Spec("news.enabled", "News Scout on", "bool", "Search the news for developments on promises."),
     Spec(
         "news.max_calls_per_run",
@@ -79,14 +65,6 @@ EDITABLE: tuple[Spec, ...] = (
         "News minimum relevance",
         "float",
         "0-1; results below are rejected.",
-        0,
-        1,
-    ),
-    Spec(
-        "verifier.relevance_min_confidence",
-        "Source relevance minimum",
-        "float",
-        "0-1; sources below are not citable.",
         0,
         1,
     ),
@@ -146,8 +124,8 @@ def apply_overrides(base: AppConfig, overrides: dict[str, Any]) -> AppConfig:
     sources = base.news_sources
     for key, value in overrides.items():
         if key == "outlets":
-            sources = NewsSourcesConfig.model_validate(
-                {"outlets": value, "official_suffixes": list(base.news_sources.official_suffixes)}
+            sources = base.news_sources.model_copy(
+                update={"outlets": NewsSourcesConfig.model_validate({"outlets": value}).outlets}
             )
             continue
         section, field = key.split(".", 1)

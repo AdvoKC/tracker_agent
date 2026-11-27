@@ -78,7 +78,7 @@ def test_argv_is_trimmed_and_tool_scoped(llm_cfg: LLMConfig, tmp_path: Path) -> 
     for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"):
         assert flag in argv
     assert argv[-2:] == ["--", "USER"]  # prompt can't be swallowed by a variadic flag
-    no_tools = c.argv(LLMRequest("classifier", "classifier", "S", "U", {}))
+    no_tools = c.argv(LLMRequest("writer", "writer", "S", "U", {}))
     assert no_tools[no_tools.index("--tools") + 1] == ""
     assert "--allowedTools" not in no_tools
 
@@ -161,15 +161,13 @@ def test_recording_success_failure_and_auth_lockout(db: Session) -> None:
     ("name", "values"),
     [
         (
-            "classifier",
+            "writer",
             {
-                "max_delta": "15",
-                "promise_title": "t",
-                "meter_name": "m",
-                "status": "s",
-                "base_score": "50",
-                "threshold": "60",
-                "changes": "- c",
+                "min_words": "60",
+                "max_words": "100",
+                "target_words": "80",
+                "house_examples": "e",
+                "input_json": "{}",
             },
         ),
         (

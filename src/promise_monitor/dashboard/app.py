@@ -32,6 +32,7 @@ from promise_monitor.dashboard import (
     routes_activity,
     routes_admin,
     routes_auth,
+    routes_evidence,
     routes_meters,
     routes_review,
     routes_submissions,
@@ -129,6 +130,7 @@ def create_app(
     for module in (
         routes_auth,
         routes_activity,
+        routes_evidence,
         routes_meters,
         routes_review,
         routes_submissions,

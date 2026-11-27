@@ -12,15 +12,17 @@ Nothing the model returns is trusted. Each result is checked IN CODE:
 - GROUNDING: the URL must appear in the RAW WebSearch tool results of that same call
   (``LLMResponse.search_hits``, produced by the search tool, not the model). This stops
   invented or altered URLs; found live on 2026-11-17 (a non-existent Channels TV link);
-- the URL must be well-formed and on the outlet allowlist (config/news_sources.yaml);
+- the URL must be well-formed and from a Nigerian outlet, an official site or a known outlet,
+  and not blocked (config/news_sources.yaml, domain/urls.py);
 - ``published_date`` must be a full date, after the promise's cutoff, and not in the future;
 - it must be a concrete development with relevance ≥ ``news.min_relevance``;
 - a URL already stored for that promise is a duplicate;
 - at most ``max_results_per_promise`` are accepted per promise per run;
 - one URL is accepted for ONE promise only (highest relevance; earlier runs win), so a story
   that touches several promises yields one article, not several near-duplicates.
-Every result is stored in ``news_items`` with ``accepted``/``rejected`` and a reason.
-Accepted items still go through source verification (P4) before any article cites them.
+Every result is stored in ``news_items``: ``pending`` if it passed (a coordinator then
+accepts or rejects it on the dashboard's Evidence page, see ``evidence.py``) or ``rejected``
+with a reason. Nothing is written from a news item until a coordinator accepts it.
 """
 
 from __future__ import annotations
@@ -34,7 +36,6 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from promise_monitor.agents.classifier import STATUS_LABELS, NewsFinding
 from promise_monitor.config import NewsConfig, NewsSourcesConfig, Outlet
 from promise_monitor.db.models import (
     Meter,
@@ -44,7 +45,13 @@ from promise_monitor.db.models import (
     PromiseIndex,
     PromiseSnapshot,
 )
-from promise_monitor.domain.urls import allowed_domains_text, allowed_outlet, normalize_url
+from promise_monitor.domain.qa import STATUS_LABELS
+from promise_monitor.domain.urls import (
+    allowed_domains_text,
+    allowed_outlet,
+    normalize_url,
+    outlet_reject_reason,
+)
 from promise_monitor.llm.base import LLMAuthError, LLMClient, LLMError, LLMRequest
 from promise_monitor.llm.prompts import load_prompt
 from promise_monitor.logging_setup import get_logger
@@ -100,7 +107,7 @@ class Candidate:
 
 @dataclass
 class ScoutResult:
-    findings: dict[uuid.UUID, list[NewsFinding]] = field(default_factory=dict)  # by meter
+    pending: dict[uuid.UUID, int] = field(default_factory=dict)  # new pending items by meter
     calls: int = 0
     failed_calls: int = 0
     searched: int = 0
@@ -181,8 +188,8 @@ def _reject_reason(
     cfg: NewsConfig,
     today: date,
 ) -> str | None:
-    if allowed_outlet(url, sources) is None:
-        return "outlet_not_allowed"
+    if (outlet_reason := outlet_reject_reason(url, sources)) is not None:
+        return outlet_reason
     if published is None:
         return "date_imprecise"
     if published <= c.cutoff:
@@ -269,6 +276,8 @@ def meter_context(
     meter_sources = NewsSourcesConfig(
         outlets=(*sources.outlets, *(o for o in extra if o.domain not in known)),
         official_suffixes=sources.official_suffixes,
+        nigerian_suffixes=sources.nigerian_suffixes,
+        blocked=sources.blocked,
     )
     return "\n".join(lines), meter_sources
 
@@ -385,14 +394,15 @@ def _store_results(
     }
     accepted_per_promise: dict[uuid.UUID, int] = defaultdict(int)
     # One story → one promise → one article. Highest relevance wins within the batch;
-    # a URL already accepted for any promise on an earlier run is never accepted again.
+    # a URL already pending/accepted for any promise on an earlier run is never taken again.
     candidate_urls = {
         normalize_url(str(r.get("url", ""))) for r in raw_results if isinstance(r, dict)
     }
     claimed_urls = set(
         session.scalars(
             select(NewsItem.url).where(
-                NewsItem.state == "accepted", NewsItem.url.in_([u for u in candidate_urls if u])
+                NewsItem.state.in_(("pending", "accepted")),
+                NewsItem.url.in_([u for u in candidate_urls if u]),
             )
         )
     )
@@ -445,7 +455,7 @@ def _store_results(
             relevance=float(r.get("relevance", 0) or 0),
             search_grounded=url in grounding,
             search_title=grounding.get(url),
-            state="rejected" if reason else "accepted",
+            state="rejected" if reason else "pending",
             reject_reason=reason,
             found_at=now,
         )
@@ -454,21 +464,7 @@ def _store_results(
         if reason:
             result.rejected[reason] = result.rejected.get(reason, 0) + 1
             continue
-        assert published is not None
         claimed_urls.add(url)
         accepted_per_promise[c.promise_id] += 1
         result.accepted += 1
-        result.findings.setdefault(c.meter_id, []).append(
-            NewsFinding(
-                news_item_id=item.id,
-                promise_id=c.promise_id,
-                meter_id=c.meter_id,
-                url=url,
-                outlet=outlet,
-                headline=item.headline,
-                published_date=published,
-                summary=item.summary,
-                development_type=item.development_type or "",
-                relevance=item.relevance,
-            )
-        )
+        result.pending[c.meter_id] = result.pending.get(c.meter_id, 0) + 1

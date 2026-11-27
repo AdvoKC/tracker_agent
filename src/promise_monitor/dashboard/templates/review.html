@@ -1,8 +1,8 @@
 {% extends "base.html" %}{% from "_macros.html" import state, meter_select %}
-{% block title %}Review{% endblock %}
+{% block title %}Drafts{% endblock %}
 {% block content %}
-<header class="page-head"><div><h1>Review queue</h1>
-<p class="sub">Open each draft, check it against its sources, edit if needed, then approve or reject. Leads are changes whose sources couldn't be verified.</p></div></header>
+<header class="page-head"><div><h1>Drafted updates</h1>
+<p class="sub">Updates written from evidence you accepted (or your briefs). Open each draft, check it against its source, edit if needed, then approve or reject.</p></div></header>
 <form class="filters" method="get">
   {{ meter_select(meter_options, meter_q) }}
   <select name="state" aria-label="State">
@@ -25,16 +25,16 @@
 {% else %}<tr><td colspan="6" class="muted">Nothing here.</td></tr>{% endfor %}
 </tbody></table></div>
 {% if state_q == 'open' %}
-<h2 class="section">Evidence leads <span class="count">{{ leads|length }}</span></h2>
+<h2 class="section">Dead links (accepted, but nothing could be read) <span class="count">{{ leads|length }}</span></h2>
 <div class="scroll"><table>
-<thead><tr><th>Promise</th><th>Meter</th><th>Why it's a lead</th><th>Found</th></tr></thead>
+<thead><tr><th>Promise</th><th>Meter</th><th>Why no draft</th><th>Found</th></tr></thead>
 <tbody>
 {% for g in leads %}
 <tr><td><a href="/review/leads/{{ g.group_id }}">{{ titles.get(g.promise_id, '(promise)')[:100] }}</a></td>
 <td class="small">{{ meters[g.meter_id].name if g.meter_id in meters }}</td>
 <td class="small">{% set n = (g.notes or ['sources could not be verified'])|first %}{% if n.startswith('blocked:') %}<span class="pill v-unverifiable">agent blocked: confirm source</span>{% else %}{{ n }}{% endif %}</td>
 <td class="small">{{ local(g.created_at) }}</td></tr>
-{% else %}<tr><td colspan="4" class="muted">No open leads.</td></tr>{% endfor %}
+{% else %}<tr><td colspan="4" class="muted">None.</td></tr>{% endfor %}
 </tbody></table></div>
 {% endif %}
 {% endblock %}

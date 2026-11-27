@@ -1,9 +1,11 @@
 """Writer eval (PRD §8 P5 exit: ≥90% of fixture groups pass QA within 3 rewrites).
 
 Cases are built from the recorded API fixtures (real promise titles, update texts and
-evidence links), alternating new-evidence and status-change framings, plus two
-synthetic news_update cases (one verified, one verified_partial) on illustrative
-example.org URLs. Nothing is written to the database; nothing here is publishable.
+evidence links), alternating the two inputs the Writer gets: accepted news evidence
+(``news_update``) and a coordinator brief that re-rates the promise (``coordinator_update``
++ ``status_change``), plus two synthetic news_update cases (one verified, one
+verified_partial) on illustrative example.org URLs. Nothing is written to the database;
+nothing here is publishable.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from promise_monitor.api.models import ApiPromiseDetail
 from promise_monitor.config import PROJECT_ROOT
 from promise_monitor.domain.normalize import normalize_promise
 from promise_monitor.domain.qa import STATUS_LABELS, QAContext
-from promise_monitor.domain.urls import normalize_url
+from promise_monitor.domain.urls import host_of, normalize_url
 from promise_monitor.house_style import eligible_example
 
 FIXTURES = PROJECT_ROOT / "tests" / "fixtures" / "api"
@@ -113,10 +115,10 @@ def _build_cases(fixtures: Path = FIXTURES) -> list[EvalCase]:
             if tracker_type == "legislative"
             else "President Bola Ahmed Tinubu"
         )
-        status_change = i % 2 == 1 and n.status != "not_yet_rated"
+        brief = i % 2 == 1 and n.status != "not_yet_rated"
         changes: list[dict[str, Any]] = []
         old = None
-        if status_change:
+        if brief:
             old = "not_yet_rated"
             changes.append(
                 {
@@ -125,10 +127,20 @@ def _build_cases(fixtures: Path = FIXTURES) -> list[EvalCase]:
                     "new_status": STATUS_LABELS[n.status],
                 }
             )
-        changes.append({"type": "new_evidence", "update_text": u.text[:1500]})
+            changes.append({"type": "coordinator_update", "description": u.text[:1500]})
+        else:
+            changes.append(
+                {
+                    "type": "news_update",
+                    "outlet": host_of(externals[0]) or "news outlet",
+                    "headline": _first_line(u.text),
+                    "published_date": u.created_at[:10] or None,
+                    "summary": u.text[:600],
+                }
+            )
         cases.append(
             EvalCase(
-                name=f"{os.path.basename(f)[:14]}:{'status' if status_change else 'evidence'}",
+                name=f"{os.path.basename(f)[:14]}:{'brief' if brief else 'news'}",
                 writer_input={
                     "meter": {"name": meter_name, "office": tracker_type or "presidential"},
                     "promise": {

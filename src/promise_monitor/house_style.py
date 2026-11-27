@@ -23,7 +23,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from promise_monitor.db.models import Meter, PromiseIndex, PromiseSnapshot
+from promise_monitor.db.models import Meter, PromiseIndex, PromiseSnapshot, PtSubmission
 
 LQ, RQ = "\u2018", "\u2019"  # the curly single quotes AdvoKC uses around the rating
 CLOSER = re.compile(
@@ -74,9 +74,18 @@ def house_examples(
     *,
     exclude_promise: uuid.UUID | None = None,
 ) -> list[str]:
-    """Up to ``n`` real AdvoKC updates: same meter first, then same meter family, recent first."""
+    """Up to ``n`` real AdvoKC updates: same meter first, then same meter family, recent first.
+
+    Updates this system published (P12) are skipped: the Writer learns from people's writing,
+    never from its own."""
     if n <= 0:
         return []
+    ours = {
+        str(u)
+        for u in session.scalars(
+            select(PtSubmission.remote_update_id).where(PtSubmission.remote_update_id.is_not(None))
+        )
+    }
     rows = session.execute(
         select(
             PromiseIndex.meter_id,
@@ -93,6 +102,8 @@ def house_examples(
         if pid == exclude_promise:
             continue
         for u in (content or {}).get("updates") or []:
+            if str(u.get("update_id")) in ours:
+                continue
             text = _clean(str(u.get("text") or ""))
             words = len(text.split())
             if (

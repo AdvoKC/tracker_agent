@@ -7,22 +7,22 @@
     <h1>Welcome back, {{ user.name.split(' ')[0] }}</h1>
     <p class="sub">{% if user.role != 'superadmin' %}Showing your meters only. {% endif %}Daily run at 08:00 WAT.</p>
   </div>
-  {% if shadow %}<div class="callout info compact">{{ icon('alert') }}<div><strong>Shadow mode</strong><br><span class="small">Approvals are held; nothing is published yet.</span></div></div>{% endif %}
 </header>
 
 <div class="kpis">
-  <a class="kpi accent" href="/review">{{ icon('review', 'i kpi-i') }}<div class="n">{{ open_articles }}</div><div class="l">drafts to review</div></a>
+  <a class="kpi accent" href="/evidence">{{ icon('searches', 'i kpi-i') }}<div class="n">{{ pending_evidence }}</div><div class="l">evidence to check</div></a>
+  <a class="kpi" href="/review">{{ icon('review', 'i kpi-i') }}<div class="n">{{ open_articles }}</div><div class="l">drafts to review</div></a>
   <a class="kpi {{ 'warn' if attention }}" href="/review?state=needs_attention">{{ icon('alert', 'i kpi-i') }}<div class="n">{{ attention }}</div><div class="l">need attention (failed QA)</div></a>
-  <a class="kpi {{ 'warn' if leads }}" href="/review">{{ icon('lead', 'i kpi-i') }}<div class="n">{{ leads }}</div><div class="l">evidence leads (sources to check)</div></a>
-  <a class="kpi" href="/review?state=approved">{{ icon('check', 'i kpi-i') }}<div class="n">{{ approved }}</div><div class="l">approved{{ ' (held)' if shadow }}</div></a>
+  <a class="kpi {{ 'warn' if leads }}" href="/review">{{ icon('lead', 'i kpi-i') }}<div class="n">{{ leads }}</div><div class="l">dead links (no draft)</div></a>
+  <a class="kpi" href="/review?state=approved">{{ icon('check', 'i kpi-i') }}<div class="n">{{ approved }}</div><div class="l">approved</div></a>
 </div>
 
 <div class="grid2">
   <section class="card">
-    <h2>{{ icon('updates', 'i sm') }} Changes detected <span class="hint">last 7 days</span></h2>
+    <h2>{{ icon('updates', 'i sm') }} Updates started <span class="hint">last 7 days</span></h2>
     {% if events_week %}{% set mx = events_week.values()|max %}
     <ul class="bars">{% for k, v in events_week|dictsort %}<li><a href="/updates?type={{ k }}"><span class="bl">{{ k|replace('_',' ') }}</span><span class="bt"><meter min="0" max="{{ mx }}" value="{{ v }}">{{ v }}</meter></span><span class="bn">{{ v }}</span></a></li>{% endfor %}</ul>
-    {% else %}{{ empty('No changes detected this week.') }}{% endif %}
+    {% else %}{{ empty('No evidence accepted or briefs written this week.') }}{% endif %}
   </section>
   <section class="card">
     <h2>{{ icon('searches', 'i sm') }} News Scout <span class="hint">last 7 days</span></h2>

@@ -1,6 +1,10 @@
-# Outlets the News Scout may cite (PRD §3.9). Enforced in code: any result whose host is not
-# listed here (exact domain or subdomain) is rejected, whatever the model returns.
-# Keep the list editorially balanced; changes are an editorial decision, note them in the PR.
+# Where the News Scout may cite evidence from (PRD §3.9). Enforced in code (domain/urls.py),
+# whatever the model returns. A URL is accepted when its host is NOT blocked and is one of:
+#   - a known outlet below (any domain; its name is shown on the evidence row),
+#   - an official site (official_suffixes),
+#   - any Nigerian site (nigerian_suffixes, i.e. *.ng and *.com.ng).
+# Every accepted item is still reviewed by a coordinator before anything is written.
+# The blocklist and the list of named outlets are editorial decisions: note changes in the PR.
 outlets:
   # Nigerian national press / broadcasters
   - {domain: premiumtimesng.com, name: Premium Times}
@@ -18,6 +22,21 @@ outlets:
   - {domain: arise.tv, name: Arise News}
   - {domain: nannews.ng, name: News Agency of Nigeria}
   - {domain: icirnigeria.org, name: The ICIR}
+  # Nigerian outlets on non-.ng domains (*.ng sites need no entry; they are accepted anyway)
+  - {domain: saharareporters.com, name: Sahara Reporters}
+  - {domain: sunnewsonline.com, name: The Sun Nigeria}
+  - {domain: peoplesgazette.com, name: Peoples Gazette}
+  - {domain: ripplesnigeria.com, name: Ripples Nigeria}
+  - {domain: nairametrics.com, name: Nairametrics}
+  - {domain: humanglemedia.com, name: HumAngle}
+  - {domain: dailynigerian.com, name: Daily Nigerian}
+  - {domain: newtelegraphng.com, name: New Telegraph}
+  - {domain: dailytimesng.com, name: Daily Times Nigeria}
+  - {domain: tvcnews.tv, name: TVC News}
+  - {domain: freedomradionig.com, name: Freedom Radio}
+  - {domain: dataphyte.com, name: Dataphyte}
+  - {domain: techcabal.com, name: TechCabal}
+  - {domain: theafricareport.com, name: The Africa Report}
   # International
   - {domain: reuters.com, name: Reuters}
   - {domain: apnews.com, name: Associated Press}
@@ -27,3 +46,10 @@ outlets:
 official_suffixes:
   - gov.ng
   - nass.gov.ng
+# Any host under these suffixes counts as a Nigerian site.
+nigerian_suffixes:
+  - ng
+# Never accepted, even on *.ng (known fake-news, satire or content-farm sites). Owner-maintained.
+# promisetracker.ng is the tracker itself: our own updates are not outside evidence.
+blocked:
+  - promisetracker.ng

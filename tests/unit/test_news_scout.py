@@ -15,7 +15,7 @@ from promise_monitor.domain.urls import allowed_outlet, normalize_url
 from promise_monitor.llm.base import LLMAuthError, LLMError
 from tests.conftest import REPO_ROOT
 from tests.fakes import FakeLLM
-from tests.unit.test_monitor import FakeSite, Runner
+from tests.unit.test_monitor import METER_ID, FakeSite, Runner
 from tests.unit.test_monitor import session as session
 from tests.unit.test_monitor import site as site
 
@@ -86,7 +86,9 @@ def test_allowlist(app_cfg: AppConfig) -> None:
     assert allowed_outlet("https://news.punchng.com/x", s) == "Punch"
     assert allowed_outlet("https://notpunchng.com/x", s) is None
     assert allowed_outlet("https://statehouse.gov.ng/x", s) == "Official (statehouse.gov.ng)"
-    assert allowed_outlet("https://randomblog.ng/x", s) is None
+    assert allowed_outlet("https://randomblog.ng/x", s) == "Nigerian site (randomblog.ng)"
+    assert allowed_outlet("https://randomblog.com/x", s) is None
+    assert allowed_outlet("https://promisetracker.ng/blog/x", s) is None  # the tracker itself
 
 
 # ------------------------------------------------------------------------- scouting
@@ -96,7 +98,7 @@ def test_accepts_valid_and_rejects_each_bad_case(baselined: Session, app_cfg: Ap
     out = {
         "results": [
             item(),
-            item(url="https://randomblog.ng/story"),  # outlet_not_allowed
+            item(url="https://randomblog.com/story"),  # outlet_not_nigerian
             item(url="https://punchng.com/old", published_date="2020-01-01"),  # too_old
             item(url="https://punchng.com/month", published_date="2026-11"),  # date_imprecise
             item(url="https://punchng.com/fut", published_date="2027-01-01"),  # future_date
@@ -110,7 +112,7 @@ def test_accepts_valid_and_rejects_each_bad_case(baselined: Session, app_cfg: Ap
     res = scout(baselined, llm, app_cfg)
     assert res.accepted == 1
     assert res.rejected == {
-        "outlet_not_allowed": 1,
+        "outlet_not_nigerian": 1,
         "too_old": 1,
         "date_imprecise": 1,
         "future_date": 1,
@@ -119,9 +121,10 @@ def test_accepts_valid_and_rejects_each_bad_case(baselined: Session, app_cfg: Ap
         "unknown_promise_ref": 1,
         "bad_url": 1,
     }
-    [findings] = res.findings.values()
-    assert findings[0].url == "https://premiumtimesng.com/news/2026/11/bill-passes.html"
-    assert findings[0].outlet == "Premium Times"
+    assert res.pending == {METER_ID: 1}
+    [pending] = baselined.scalars(select(NewsItem).where(NewsItem.state == "pending"))
+    assert pending.url == "https://premiumtimesng.com/news/2026/11/bill-passes.html"
+    assert pending.outlet == "Premium Times"
     stored = baselined.scalar(select(func.count()).select_from(NewsItem))
     assert stored == 7  # everything with a URL we could parse and a known ref is audited
     req = llm.requests[0]
@@ -197,7 +200,7 @@ def test_one_story_is_accepted_for_one_promise_only(baselined: Session, app_cfg:
     res = scout(baselined, FakeLLM(out), app_cfg)
     assert res.accepted == 1
     assert res.rejected == {"same_story_other_promise": 1}
-    [f] = next(iter(res.findings.values()))
+    [f] = baselined.scalars(select(NewsItem).where(NewsItem.state == "pending"))
     assert f.relevance == 0.95  # the most relevant promise keeps the story
     # a later run can't attach the same story to yet another promise
     for st in baselined.scalars(select(NewsSearchState)):
@@ -249,7 +252,6 @@ def test_batches_are_single_meter_and_keep_rotation_order() -> None:
 def test_meter_context_and_extra_outlets(baselined: Session, app_cfg: AppConfig) -> None:
     from promise_monitor.agents.news_scout import meter_context
     from promise_monitor.db.models import Meter, MeterSettings
-    from tests.unit.test_monitor import METER_ID
 
     baselined.add(
         MeterSettings(

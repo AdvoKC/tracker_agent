@@ -21,7 +21,7 @@ These are NOT concrete developments: opinion pieces, editorials, analysis, inter
 
 Hard rules:
 1. Report ONLY articles you actually saw in search results during this session. Copy each URL exactly. Never guess, construct or shorten a URL.
-2. Only report articles from these sites (or their subdomains): $allowed_domains
+2. Only report articles from Nigerian news sources: $allowed_domains. Prefer established news organisations; skip personal blogs, forums and social media posts.
 3. Only report articles published AFTER the cutoff date given for each promise. `published_date` must be a full date (YYYY-MM-DD) taken from the article or search result. If you cannot tell the exact day, leave the article out.
 4. Up to $max_per_promise concrete-development articles per promise, plus up to 2 non-concrete ones (see rule 7). Prefer the most recent and the most authoritative. Prefer different outlets over the same story repeated.
 5. `summary`: 1–2 neutral sentences stating only what the article reports. No opinion and no judgement about whether the promise is being kept.

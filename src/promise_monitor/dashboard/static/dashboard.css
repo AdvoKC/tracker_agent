@@ -228,7 +228,7 @@ html:not(.js) .toasts { position: static; width: auto; margin-bottom: 14px; }
 .badge.not_yet_rated { background: var(--unrated-bg); color: var(--unrated); } .badge.not_yet_rated .dot { background: var(--unrated-dot); }
 .pill { display: inline-flex; align-items: center; gap: 5px; padding: 1px 9px; border-radius: 999px; font-size: .76rem; font-weight: 600; border: 1px solid var(--line); color: var(--muted); background: var(--surface); white-space: nowrap; text-transform: capitalize; }
 .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .85; }
-.pill.st-in_review, .pill.st-queued, .pill.st-verified, .pill.st-running, .pill.st-drafted, .pill.v-verified_partial { color: var(--info); background: var(--info-bg); border-color: transparent; }
+.pill.st-in_review, .pill.st-pending, .pill.st-queued, .pill.st-verified, .pill.st-running, .pill.st-drafted, .pill.v-verified_partial { color: var(--info); background: var(--info-bg); border-color: transparent; }
 .pill.st-needs_attention, .pill.st-needs_sources, .pill.st-stale, .pill.st-degraded, .pill.st-busy, .pill.st-lost, .pill.v-unverifiable { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
 .pill.st-approved, .pill.st-published, .pill.st-ok, .pill.st-done, .pill.st-accepted, .pill.st-success, .pill.v-verified { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
 .pill.st-rejected, .pill.st-failed, .pill.v-broken { color: var(--danger); background: var(--danger-bg); border-color: transparent; }
@@ -389,3 +389,11 @@ dialog h2 { margin-top: 0; }
   .side, .topbar, .decision-bar, .toasts, .filters { display: none !important; }
   .shell { display: block; }
 }
+
+/* ---------- evidence review ---------- */
+.evidence-item { display: grid; gap: 6px; }
+.evidence-item .ev-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.evidence-item .ev-head a { font-weight: 600; }
+.evidence-item form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0; }
+.evidence-item form input[type="text"] { flex: 1 1 220px; min-width: 0; }
+.evidence-promise { margin: 18px 0 6px; font-size: 1rem; }

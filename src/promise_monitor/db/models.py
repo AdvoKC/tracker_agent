@@ -225,11 +225,16 @@ class LLMCall(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
-NEWS_ITEM_STATES = ("accepted", "rejected")
+NEWS_ITEM_STATES = ("pending", "accepted", "rejected")
 
 
 class NewsItem(Base):
-    """Every result the News Scout returned, accepted or not, with the reason (audit trail)."""
+    """Every result the News Scout returned, with the reason when rejected (audit trail).
+
+    ``pending`` = passed every code check and waits for a coordinator's Accept/Reject;
+    ``accepted`` = a coordinator accepted it (an update is written from it); ``rejected`` =
+    failed a code check (``reject_reason``) or a coordinator rejected it (``"coordinator"``).
+    """
 
     __tablename__ = "news_items"
     __table_args__ = (
@@ -251,9 +256,12 @@ class NewsItem(Base):
     relevance: Mapped[float] = mapped_column()
     search_grounded: Mapped[bool] = mapped_column(Boolean, default=False)
     search_title: Mapped[str | None] = mapped_column(Text)  # title from the RAW search result
-    state: Mapped[str] = mapped_column(String(16))
+    state: Mapped[str] = mapped_column(String(16), index=True)
     reject_reason: Mapped[str | None] = mapped_column(String(64))
     found_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.user_id"))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    decision_note: Mapped[str | None] = mapped_column(Text)
 
 
 class NewsSearchState(Base):
@@ -514,7 +522,12 @@ class PtToken(Base):
     remote_token_id: Mapped[str] = mapped_column(String(128))  # the backend's id (whoami)
     last4: Mapped[str] = mapped_column(String(4))
     meter_ids: Mapped[list[str]] = mapped_column(JSON_TYPE, default=list)  # from whoami
+    scopes: Mapped[list[str]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]"
+    )  # from whoami: updates:publish, updates:rate
     holder_name: Mapped[str | None] = mapped_column(String(255))
+    # The Promise Tracker account's email (whoami); must equal the dashboard user's email.
+    holder_email: Mapped[str | None] = mapped_column(String(320))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -524,7 +537,11 @@ SUBMISSION_STATES = ("pending_review", "published", "rejected", "withdrawn")
 
 
 class PtSubmission(Base):
-    """One approved article sent to Promise Tracker's review queue. One per article, ever."""
+    """One approved article published on Promise Tracker. One per article, ever.
+
+    ``rating_from``/``rating_to`` record the promise rating before and after (equal unless
+    the update re-rated it). ``remote_edited_at`` is the last editor edit we were told about.
+    """
 
     __tablename__ = "pt_submissions"
     __table_args__ = (CheckConstraint(_in("remote_state", SUBMISSION_STATES), name="remote_state"),)
@@ -543,6 +560,9 @@ class PtSubmission(Base):
     remote_state: Mapped[str] = mapped_column(String(20), index=True)
     remote_update_id: Mapped[str | None] = mapped_column(String(64), index=True)
     reviewer_note: Mapped[str | None] = mapped_column(Text)
+    rating_from: Mapped[str | None] = mapped_column(String(32))
+    rating_to: Mapped[str | None] = mapped_column(String(32))
+    remote_edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(Text)

@@ -1,0 +1,39 @@
+{% extends "base.html" %}{% from "_macros.html" import state, meter_select, evidence_item, icon, empty %}
+{% block title %}Evidence{% endblock %}
+{% block content %}
+<header class="page-head"><div><h1>Evidence to check <span class="count">{{ pending_count }}</span></h1>
+<p class="sub">News the agent found in Nigerian outlets for your promises. Open the article. If it really reports a development on that promise, accept it and Claude writes a short update (under 100 words) for you to review. Otherwise reject it.</p></div></header>
+<form class="filters" method="get">
+  {{ meter_select(meter_options, meter_q) }}
+  <button class="ghost" type="submit">Filter</button>
+</form>
+
+{% for sec in sections %}
+<h2 class="section"><a href="/meters/{{ sec.meter.id }}">{{ sec.meter.name }}</a></h2>
+{% for pid, items in sec.promises %}
+<h3 class="evidence-promise"><a href="/promises/{{ pid }}">{{ titles.get(pid, '(promise)')[:160] }}</a></h3>
+{% for n in items %}{{ evidence_item(n, csrf, back) }}{% endfor %}
+{% endfor %}
+{% else %}
+{{ empty('Nothing to check. New evidence appears here after the daily run.') }}
+{% endfor %}
+
+<h2 class="section">Recently accepted</h2>
+{% if working %}<p class="muted small live" data-poll="6"><span class="spinner" aria-hidden="true"></span> Writing… this page refreshes itself.</p>{% endif %}
+<div class="scroll"><table class="stackable">
+<thead><tr><th>Article</th><th>Promise</th><th>Update</th></tr></thead>
+<tbody>
+{% for r in recent %}
+<tr>
+  <td><a href="{{ r.n.url }}" rel="noopener noreferrer" target="_blank">{{ r.n.headline[:110] }}</a><div class="muted small">{{ r.n.outlet }} · {{ r.n.published_date or '?' }}</div></td>
+  <td class="small"><a href="/promises/{{ r.n.promise_id }}">{{ r.title[:100] }}</a></td>
+  <td>{% if r.article %}<a class="pill st-{{ r.article.state }}" href="/review/articles/{{ r.article.article_id }}">draft: {{ r.article.state|replace('_',' ') }} →</a>
+  {% elif r.group and r.group.state == 'needs_sources' %}<a class="pill st-needs_sources" href="/review/leads/{{ r.group.group_id }}">dead link →</a>
+  {% elif r.job and r.job.state in ('queued','running') %}<span class="pill st-running">writing</span>
+  {% elif r.job and r.job.state in ('failed','busy','lost') %}<span class="pill st-stale">not written ({{ r.job.state }})</span>{% if user.role == 'superadmin' %} <a class="small" href="/admin/jobs/{{ r.job.job_id }}">job</a>{% endif %}
+  {% if r.group and r.group.state in ('queued','verified') %}<form method="post" action="/evidence/retry/{{ r.group.group_id }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="back" value="{{ back }}"><button class="ghost" type="submit">Try again</button></form>{% endif %}
+  {% else %}<span class="pill st-queued">queued</span>{% endif %}</td>
+</tr>
+{% else %}<tr><td colspan="3" class="muted">Nothing accepted yet.</td></tr>{% endfor %}
+</tbody></table></div>
+{% endblock %}

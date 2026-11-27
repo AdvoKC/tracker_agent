@@ -38,18 +38,46 @@ def _matches(host: str, domain: str) -> bool:
     return host == domain or host.endswith("." + domain)
 
 
-def allowed_outlet(url: str, sources: NewsSourcesConfig) -> str | None:
-    """Return the outlet name if ``url`` is on the allowlist, else None."""
+def outlet_reject_reason(url: str, sources: NewsSourcesConfig) -> str | None:
+    """Why ``url`` may not be cited (None = it may). Blocklist first, then Nigerian-ness."""
     host = host_of(url)
+    if any(_matches(host, d) for d in sources.blocked):
+        return "outlet_blocked"
+    return None if allowed_outlet(url, sources) else "outlet_not_nigerian"
+
+
+def allowed_outlet(url: str, sources: NewsSourcesConfig) -> str | None:
+    """The outlet's display name if ``url`` may be cited, else None.
+
+    Accepted: a known outlet (any TLD), an official site, or any host under a Nigerian
+    suffix (``*.ng``). Blocked hosts are never accepted.
+    """
+    host = host_of(url)
+    if any(_matches(host, d) for d in sources.blocked):
+        return None
     for outlet in sources.outlets:
         if _matches(host, outlet.domain):
             return outlet.name
     for suffix in sources.official_suffixes:
         if _matches(host, suffix):
             return f"Official ({host})"
+    for suffix in sources.nigerian_suffixes:
+        if _matches(host, suffix):
+            return f"Nigerian site ({host})"
     return None
 
 
 def allowed_domains_text(sources: NewsSourcesConfig) -> str:
-    domains = [o.domain for o in sources.outlets] + [f"*.{s}" for s in sources.official_suffixes]
-    return ", ".join(domains)
+    """How the rule reads in the News Scout prompt."""
+    parts = [
+        "any Nigerian news site (any domain ending in "
+        + ", ".join(f".{s}" for s in sources.nigerian_suffixes or ("ng",))
+        + ")",
+        "official sites (" + ", ".join(f"*.{s}" for s in sources.official_suffixes) + ")",
+        "these Nigerian or international outlets on other domains: "
+        + ", ".join(o.domain for o in sources.outlets),
+    ]
+    text = "; ".join(parts)
+    if sources.blocked:
+        text += ". NEVER use: " + ", ".join(sources.blocked)
+    return text

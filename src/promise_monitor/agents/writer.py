@@ -1,14 +1,16 @@
-"""Writer + Editor/QA Agents (PRD §3.5, §3.6).
+"""Writer + QA (PRD §3.5, §3.6).
 
 ``run_draft_loop`` is pure (LLM + QA only, no DB) so the eval can run it on fixture cases:
-    writer → deterministic QA (domain/qa.py) → [only if QA passes] LLM editor review
-    → on any failure, the issues go back to the writer as ``editor_feedback``
+    writer → deterministic QA (domain/qa.py)
+    → on failure, the issues go back to the writer as ``editor_feedback``
     → at most ``max_rewrites`` rewrites; then the best draft is kept with ``qa_flags``.
+There is no second LLM "editor" pass: every house-style rule is a code check, and a
+coordinator reads, edits and approves every update.
 
-``Drafter`` wraps it for verified article groups: builds the writer input from the DB
-(only citable sources), stores an ``articles`` row (``in_review`` or ``needs_attention``)
-and moves the group/events to ``drafted``. An LLM outage leaves the group ``verified``
-for the next run; nothing is auto-published (coordinators approve in P6).
+``Drafter`` wraps it for verified article groups (accepted evidence or a coordinator brief,
+see ``evidence.py``): builds the writer input from the DB (only citable sources), stores an
+``articles`` row (``in_review`` or ``needs_attention``) and moves the group/events to
+``drafted``. An LLM outage leaves the group ``verified`` to retry.
 """
 
 from __future__ import annotations
@@ -51,15 +53,6 @@ WRITER_SCHEMA: dict[str, Any] = {
     },
     "required": ["headline", "body_markdown", "sources_used"],
 }
-EDITOR_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "neutral": {"type": "boolean"},
-        "factually_consistent": {"type": "boolean"},
-        "issues": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["neutral", "factually_consistent", "issues"],
-}
 
 
 class DeferredError(RuntimeError):
@@ -91,12 +84,10 @@ def run_draft_loop(
     *,
     subject_id: str | None = None,
     writer_prompt: Prompt | None = None,
-    editor_prompt: Prompt | None = None,
     examples: list[str] | None = None,
 ) -> LoopResult:
-    """Draft until QA + editor pass or rewrites run out. Raises LLMError on outages."""
+    """Draft until QA passes or rewrites run out. Raises LLMError on outages."""
     wp = writer_prompt or load_prompt("writer")
-    ep = editor_prompt or load_prompt("editor")
     out = LoopResult()
     feedback: list[str] = []
     best: tuple[int, str, str, QAReport | None, list[str]] | None = None
@@ -120,19 +111,6 @@ def run_draft_loop(
         body = str(resp.output.get("body_markdown") or "").strip()
         report = check_article(headline, body, qa)
         issues = list(report.issues)
-
-        if not issues:
-            system, user = ep.render(
-                input_json=json.dumps(writer_input, ensure_ascii=False, indent=1),
-                headline=headline,
-                body=body,
-            )
-            review = llm.run(
-                LLMRequest("editor", ep.name, system, user, EDITOR_SCHEMA, subject_id=subject_id)
-            ).output
-            if not (review.get("neutral") and review.get("factually_consistent")):
-                editor_issues = [f"editor: {i}" for i in review.get("issues") or []]
-                issues = editor_issues or ["editor: draft failed the neutrality/fact review"]
 
         out.history.append(issues)
         if best is None or len(issues) < best[0]:
@@ -203,7 +181,6 @@ def prepare_group(
     )
     promise_url = normalize_url(promise_url_tpl.format(promise_id=group.promise_id)) or ""
     current = str(content.get("status") or "not_yet_rated")
-    updates = {u["update_id"]: u for u in content.get("updates") or []}
     news = {
         n.id: n
         for n in session.scalars(
@@ -216,26 +193,7 @@ def prepare_group(
     changes: list[dict[str, Any]] = []
     old_status = None
     for ev in events:
-        if ev.change_type == "status_change":
-            old_status = ev.old_status
-            changes.append(
-                {
-                    "type": "status_change",
-                    "old_status": STATUS_LABELS.get(ev.old_status or "", ev.old_status),
-                    "new_status": STATUS_LABELS.get(ev.new_status or "", ev.new_status),
-                }
-            )
-        elif ev.change_type == "new_evidence":
-            for uid in ev.added_update_ids or []:
-                changes.append(
-                    {
-                        "type": "new_evidence",
-                        "update_text": str(updates.get(uid, {}).get("text", ""))[:1500],
-                    }
-                )
-        elif ev.change_type == "new_promise":
-            changes.append({"type": "new_promise"})
-        elif ev.change_type == "coordinator_update":
+        if ev.change_type == "coordinator_update":
             rating = ev.new_status or current
             if rating != current and old_status is None:
                 # The coordinator re-rates the promise: report it as a rating change.
