@@ -110,7 +110,10 @@ def test_token_is_stored_encrypted_and_never_in_the_audit_log(
         tok = with_token(s, "amina@x.ng", TOKEN, box, backend, on)
         s.commit()
         assert tok.token_ciphertext != TOKEN and TOKEN not in tok.token_ciphertext
-        assert box.decrypt(tok.token_ciphertext) == TOKEN
+        assert box.decrypt(tok.token_ciphertext, tok.user_id) == TOKEN
+        # a ciphertext moved onto someone else's row doesn't decrypt for them
+        with pytest.raises(AccessError, match="doesn't belong to you"):
+            box.decrypt(tok.token_ciphertext, user(s, "bayo@x.ng").user_id)
         assert tok.last4 == TOKEN[-4:] and tok.meter_ids == [str(METER_ID)]
         dumped = json.dumps([[a.before, a.after] for a in s.scalars(select(AuditLog))])
         assert TOKEN not in dumped

@@ -27,6 +27,7 @@ from promise_monitor.api.models import (
 from promise_monitor.config import ApiConfig
 from promise_monitor.logging_setup import get_logger
 
+MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 log = get_logger(__name__)
 
 Chamber = Literal["upper-chamber", "lower-chamber"]
@@ -100,6 +101,18 @@ class PromiseTrackerClient:
     def _backoff(self, attempt: int) -> float:
         return float(self._cfg.backoff_base_seconds * (2**attempt) + self._jitter())
 
+    def _get_capped(self, path: str, params: dict[str, str] | None) -> httpx.Response:
+        """GET, reading at most MAX_RESPONSE_BYTES (largest real answer is ~330 KB)."""
+        with self._http.stream("GET", path, params=params) as resp:
+            body = bytearray()
+            for chunk in resp.iter_bytes():
+                body += chunk
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise ApiError("response too large", path=path, status=resp.status_code)
+            return httpx.Response(
+                resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request
+            )
+
     def get_data(self, path: str, params: dict[str, str] | None = None) -> Any:
         """GET ``path`` (relative to base_url) and return the envelope's ``data``."""
         path = path.lstrip("/")
@@ -108,7 +121,7 @@ class PromiseTrackerClient:
             self._throttle()
             self.request_count += 1
             try:
-                resp = self._http.get(path, params=params)
+                resp = self._get_capped(path, params)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt + 1 >= attempts:
                     raise ApiUnavailableError(f"{type(exc).__name__}", path=path) from exc

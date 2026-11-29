@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     smtp_from: str | None = None
     dashboard_secret: str | None = None  # signs session cookies; set a long random value
     dashboard_https: bool = False  # true behind HTTPS (VPS): cookies become Secure-only
+    # The reverse proxy's address(es), trusted for X-Forwarded-For (client IPs for the login
+    # throttle). Same-host proxy: keep the default. Comma-separated; never "*".
+    dashboard_proxy_ips: str = "127.0.0.1"
     token_key: str | None = None  # Fernet key encrypting coordinators' Promise Tracker API keys
 
 

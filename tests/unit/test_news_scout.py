@@ -277,3 +277,17 @@ def test_meter_context_and_extra_outlets(baselined: Session, app_cfg: AppConfig)
     req = llm.requests[0]
     assert "kanofocus.com" in req.system and "Asiwaju" in req.user
     assert "Promises to search now" in req.user
+
+
+def test_hostile_model_output_is_stored_safely(baselined: Session, app_cfg: AppConfig) -> None:
+    """Non-numeric relevance and NUL bytes used to crash (and roll back) the whole stage."""
+    bad = [
+        item(url="https://punchng.com/a", relevance="high", headline="Bill\x00 passes"),
+        item(url="https://punchng.com/b", relevance=float("nan"), summary="x\x00y"),
+        item(url="https://punchng.com/c"),
+    ]
+    res = scout(baselined, FakeLLM({"results": bad}), app_cfg)
+    rows = baselined.scalars(select(NewsItem)).all()
+    assert {r.url for r in rows} >= {"https://punchng.com/a", "https://punchng.com/c"}
+    assert all("\x00" not in (r.headline + (r.summary or "")) for r in rows)
+    assert res.accepted >= 1  # the good one still made it

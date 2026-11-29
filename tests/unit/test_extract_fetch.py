@@ -265,3 +265,30 @@ def test_hostile_markup_never_crashes_extraction() -> None:
     assert extract(nested, "text/html").title is None or True  # no RecursionError
     nul = extract(b"<html><head><title>A\x00B</title></head><body>x</body></html>", "text/html")
     assert "\x00" not in (nul.title or "")
+
+
+def test_compressed_pages_are_decoded_and_bombs_are_capped(vcfg: FetchConfig) -> None:
+    import gzip
+
+    page = gzip.compress(ARTICLE)
+    ok = make(
+        vcfg,
+        lambda r: httpx.Response(
+            200,
+            stream=httpx.ByteStream(page),
+            headers={"content-type": "text/html", "content-encoding": "gzip"},
+        ),
+        [],
+    ).fetch("https://news.example/a")
+    assert ok.status == "ok" and ok.body == ARTICLE[: vcfg.max_bytes]
+    bomb = gzip.compress(b"<html>" + b"\0" * 50_000_000)  # ~50 KB on the wire
+    res = make(
+        vcfg,
+        lambda r: httpx.Response(  # a real stream, as from the network (not pre-read)
+            200,
+            stream=httpx.ByteStream(bomb),
+            headers={"content-type": "text/html", "content-encoding": "gzip"},
+        ),
+        [],
+    ).fetch("https://news.example/a")
+    assert res.status == "ok" and len(res.body) <= vcfg.max_bytes

@@ -53,10 +53,11 @@
 {%- endmacro %}
 {% macro evidence_item(n, csrf, back) -%}
 <article class="card evidence-item">
-  <div class="ev-head"><a href="{{ n.url }}" rel="noopener noreferrer" target="_blank">{{ n.headline }}</a> {{ icon('external') }}</div>
-  <div class="muted small">{{ n.outlet or 'unknown outlet' }} · published {{ n.published_date or '?' }} · relevance {{ '%.2f'|format(n.relevance) }}{% if n.development_type %} · {{ n.development_type|replace('_',' ') }}{% endif %}</div>
-  {% if n.search_title and n.search_title != n.headline %}<div class="muted small">Search result title: {{ n.search_title }}</div>{% endif %}
-  <p class="small">{{ n.summary }}</p>
+  {# The search engine's own title comes first: the headline/summary/date are the AI's words. #}
+  <div class="ev-head"><a href="{{ n.url }}" rel="noopener noreferrer" target="_blank">{{ n.search_title or n.headline }}</a> {{ icon('external') }}</div>
+  <div class="muted small">{{ n.outlet or 'unknown outlet' }}{% if (n.outlet or '').startswith('Nigerian site (') %} <span class="pill">unlisted site</span>{% endif %} · published {{ n.published_date or '?' }} (per the AI) · relevance {{ '%.2f'|format(n.relevance) }}{% if n.development_type %} · {{ n.development_type|replace('_',' ') }}{% endif %}</div>
+  {% if n.search_title and n.headline and n.search_title != n.headline %}<div class="muted small">AI's headline: {{ n.headline }}</div>{% endif %}
+  <p class="small"><span class="muted">AI summary (check it against the article):</span> {{ n.summary }}</p>
   <form method="post" action="/evidence/{{ n.id }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="back" value="{{ back }}">

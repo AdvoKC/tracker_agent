@@ -77,20 +77,22 @@ def test_argv_is_trimmed_and_tool_scoped(llm_cfg: LLMConfig, tmp_path: Path) -> 
     assert "--bare" not in argv  # bare mode ignores OAuth logins
     for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"):
         assert flag in argv
-    assert argv[-2:] == ["--", "USER"]  # prompt can't be swallowed by a variadic flag
+    assert "USER" not in argv  # the prompt goes on stdin (not visible in /proc, no size cap)
     no_tools = c.argv(LLMRequest("writer", "writer", "S", "U", {}))
     assert no_tools[no_tools.index("--tools") + 1] == ""
     assert "--allowedTools" not in no_tools
 
 
-def test_run_success_uses_empty_workdir_and_no_stdin(llm_cfg: LLMConfig, tmp_path: Path) -> None:
+def test_run_success_uses_empty_workdir_and_prompt_on_stdin(
+    llm_cfg: LLMConfig, tmp_path: Path
+) -> None:
     runner = FakeRunner(proc(ok_stdout({"results": []})))
     resp = ClaudeCLIClient(llm_cfg, runner=runner, workdir=tmp_path).run(REQ)
     assert resp.output == {"results": []}
     assert resp.model == "claude-sonnet-5-5"
     assert resp.cost_usd == 0.01
     assert runner.calls[0]["cwd"] == tmp_path
-    assert runner.calls[0]["stdin"] == subprocess.DEVNULL
+    assert runner.calls[0]["input"] == REQ.user and "stdin" not in runner.calls[0]
 
 
 def test_retry_then_success(llm_cfg: LLMConfig, tmp_path: Path) -> None:

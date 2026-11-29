@@ -213,7 +213,8 @@ def prepare_group(
                 {
                     "type": "news_update",
                     "outlet": n.outlet,
-                    "headline": n.headline,
+                    # the search engine's title (real), not the scout's paraphrase
+                    "headline": n.search_title or n.headline,
                     "published_date": _date_text(n.published_date),
                     "summary": n.summary,
                 }

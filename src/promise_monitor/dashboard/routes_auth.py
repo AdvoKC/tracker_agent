@@ -4,11 +4,15 @@ import time
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from promise_monitor import access
 from promise_monitor.access import AccessError
 from promise_monitor.dashboard.core import (
+    EMAIL_FAILS,
+    IP_FAILS,
+    MAX_FAILS,
     current_user,
     db,
     field_str,
@@ -44,17 +48,33 @@ async def login(request: Request, s: Session = Depends(db)) -> Response:
     email = field_str(data, "email").strip().lower()
     client = request.client.host if request.client else "?"
     now_t = time.monotonic()
-    if ctx.throttle.locked(email, now_t) or ctx.throttle.locked(f"ip:{client}", now_t):
+    keys = (
+        (f"pair:{email}|{client}", MAX_FAILS),  # one source, one account
+        (f"ip:{client}", IP_FAILS),  # one source, many accounts
+        (f"email:{email}", EMAIL_FAILS),  # many sources, one account
+    )
+    if any(ctx.throttle.locked(k, now_t, limit) for k, limit in keys):
         flash(request, "err", "Too many failed attempts. Try again in 15 minutes.")
         return RedirectResponse("/login", status_code=303)
     user = access.authenticate(s, email, field_str(data, "password"))
     if user is None:
-        ctx.throttle.fail(email, now_t)
-        ctx.throttle.fail(f"ip:{client}", now_t)
+        for k, _limit in keys:
+            ctx.throttle.fail(k, now_t)
         log.warning("dashboard_login_failed")
+        known = s.scalars(select(User).where(User.email == email)).first()
+        access.audit(
+            s,
+            None,
+            "user.login_failed",
+            "user",
+            known.user_id if known else None,
+            ctx.clock(),
+            after={"email": email[:120], "ip": client[:64]},
+        )
+        s.commit()
         flash(request, "err", "Wrong email or password.")
         return RedirectResponse("/login", status_code=303)
-    ctx.throttle.clear(email)
+    ctx.throttle.clear(f"pair:{email}|{client}")
     start_session(request, user)
     user.last_login_at = ctx.clock()
     access.audit(s, user, "user.login", "user", user.user_id, ctx.clock())

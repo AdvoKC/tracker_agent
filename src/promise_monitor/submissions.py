@@ -91,16 +91,24 @@ class TokenBox:
         except (ValueError, TypeError) as exc:
             raise ValueError("PM_TOKEN_KEY is not a valid Fernet key") from exc
 
-    def encrypt(self, token: str) -> str:
-        return self._f.encrypt(token.encode()).decode()
+    # The owner's user id is sealed inside the ciphertext, so a ciphertext copied onto another
+    # user's row (database write access) fails to decrypt for them.
+    _SEP = "\x00"
 
-    def decrypt(self, ciphertext: str) -> str:
+    def encrypt(self, token: str, owner: uuid.UUID) -> str:
+        return self._f.encrypt(f"{owner}{self._SEP}{token}".encode()).decode()
+
+    def decrypt(self, ciphertext: str, owner: uuid.UUID) -> str:
         try:
-            return self._f.decrypt(ciphertext.encode()).decode()
+            plain = self._f.decrypt(ciphertext.encode()).decode()
         except InvalidToken as exc:
             raise AccessError(
                 "stored token can't be decrypted (was PM_TOKEN_KEY changed?)"
             ) from exc
+        sealed_for, sep, token = plain.partition(self._SEP)
+        if not sep or sealed_for != str(owner):
+            raise AccessError("this saved API key doesn't belong to you; save your own key again")
+        return token
 
 
 def token_box(settings: Settings) -> TokenBox | None:
@@ -210,7 +218,7 @@ def save_token(
         old.superseded_at = now  # still checks/unpublishes the updates it published
     tok = PtToken(
         user_id=user.user_id,
-        token_ciphertext=box.encrypt(raw),
+        token_ciphertext=box.encrypt(raw, user.user_id),
         remote_token_id=info.token_id,
         last4=raw[-4:],
         meter_ids=meter_ids,
@@ -473,7 +481,7 @@ def build_payload(session: Session, art: Article) -> SubmissionPayload:
 def _decrypt(tok: PtToken, box: TokenBox | None) -> str:
     if box is None:
         raise AccessError("PM_TOKEN_KEY isn't set on the server")
-    return box.decrypt(tok.token_ciphertext)
+    return box.decrypt(tok.token_ciphertext, tok.user_id)
 
 
 def _definite(exc: SubmissionError) -> bool:
@@ -788,7 +796,7 @@ def poll(
             continue
         assert box is not None
         try:
-            with client_for(box.decrypt(tok.token_ciphertext)) as client:
+            with client_for(box.decrypt(tok.token_ciphertext, tok.user_id)) as client:
                 st = client.get(sub.remote_id)
         except (SubmissionError, AccessError) as exc:
             sub.error, sub.last_checked_at = str(exc)[:300], now

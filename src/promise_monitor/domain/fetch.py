@@ -17,9 +17,10 @@ from __future__ import annotations
 import ipaddress
 import socket
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -63,6 +64,26 @@ def is_public_host(host: str, resolver: Resolver) -> bool:
     except (OSError, UnicodeError, ValueError):
         return False
     return bool(addrs) and all(is_public_ip(a) for a in addrs)
+
+
+def _decoder(encoding: str) -> Any:
+    """A bounded decompressor for the response's Content-Encoding (None = identity).
+    We decompress ourselves so output can be capped: httpx would inflate a whole chunk."""
+    enc = encoding.strip().lower()
+    if enc in ("", "identity"):
+        return None
+    if enc in ("gzip", "x-gzip", "deflate"):
+        return zlib.decompressobj(32 + zlib.MAX_WBITS)  # gzip or zlib header, auto-detected
+    raise ValueError(f"unsupported content-encoding {enc[:20]}")
+
+
+def _raw_chunks(resp: httpx.Response) -> Any:
+    """Undecoded body chunks (a response built in memory, e.g. by a test transport, has its
+    bytes already loaded: they are yielded as one chunk)."""
+    try:
+        yield from resp.iter_raw()
+    except httpx.StreamConsumed:
+        yield resp.content
 
 
 def _peer_is_public(resp: httpx.Response) -> bool:
@@ -184,15 +205,17 @@ class SafeFetcher:
                     if not ctype.startswith(SUPPORTED_TYPES):
                         return FetchResult(url, current, "unsupported", code, ctype, b"")
                     body = bytearray()
-                    for chunk in resp.iter_bytes():
-                        body.extend(chunk)
+                    dec = _decoder(resp.headers.get("content-encoding", ""))
+                    for raw in _raw_chunks(resp):
+                        room = self._cfg.max_bytes - len(body)
+                        body.extend(dec.decompress(raw, room) if dec is not None else raw)
                         if len(body) >= self._cfg.max_bytes:
                             break
                         if time.monotonic() > deadline:
                             return FetchResult(url, current, "broken", code, ctype, b"", "too slow")
                     body_bytes = bytes(body[: self._cfg.max_bytes])
                     return FetchResult(url, current, "ok", code, ctype, body_bytes)
-            except (httpx.InvalidURL, httpx.DecodingError, ValueError) as exc:
+            except (httpx.InvalidURL, httpx.DecodingError, ValueError, zlib.error) as exc:
                 return FetchResult(url, current, "broken", None, None, b"", type(exc).__name__)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt + 1 < attempts:

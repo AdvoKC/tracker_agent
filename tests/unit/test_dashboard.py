@@ -427,3 +427,25 @@ def test_login_throttle_memory_is_bounded() -> None:
     for i in range(core.MAX_THROTTLE_KEYS + 500):
         t.fail(f"user{i}@x.ng", 0.0)
     assert len(t.fails) <= core.MAX_THROTTLE_KEYS
+
+
+def test_one_attacker_cannot_lock_the_owner_out_and_failures_are_audited(
+    app_client: TestClient, factory: sessionmaker[Session], world: dict[str, uuid.UUID]
+) -> None:
+    from promise_monitor.dashboard import core
+
+    th = core.Throttle()
+    owner, attacker = "pair:admin@x.ng|10.0.0.1", "pair:admin@x.ng|6.6.6.6"
+    for _ in range(core.MAX_FAILS):
+        th.fail(attacker, 0.0)
+        th.fail("email:admin@x.ng", 0.0)
+    assert th.locked(attacker, 1.0)
+    assert not th.locked(owner, 1.0)
+    assert not th.locked("email:admin@x.ng", 1.0, core.EMAIL_FAILS)
+    app_client.post(
+        "/login",
+        data={"email": "admin@x.ng", "password": "wrong-password!!", "csrf": csrf(app_client)},
+    )
+    with factory() as s:
+        row = s.scalars(select(AuditLog).where(AuditLog.action == "user.login_failed")).one()
+        assert row.entity_id == str(world["admin"]) and row.user_id is None

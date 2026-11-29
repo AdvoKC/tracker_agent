@@ -29,6 +29,9 @@ from promise_monitor.settings_store import effective_config
 from promise_monitor.submissions import ClientFactory, TokenBox
 
 MAX_FAILS, LOCK_SECONDS = 5, 15 * 60
+# Login: one source guessing one account is stopped after MAX_FAILS; the account itself only
+# locks after many failures from many sources, so a single attacker can't lock its owner out.
+IP_FAILS, EMAIL_FAILS = 20, 50
 MAX_THROTTLE_KEYS = 10_000  # bounded memory: old keys are pruned first
 SESSION_MAX_AGE = 12 * 3600  # absolute: sign in again 12 h after signing in
 _DOMAIN = re.compile(r"^(?=.{4,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$")
@@ -47,10 +50,13 @@ class NotFoundError(Exception):
 class Throttle:
     fails: dict[str, list[float]] = field(default_factory=dict)
 
-    def locked(self, key: str, now: float) -> bool:
+    def locked(self, key: str, now: float, limit: int = MAX_FAILS) -> bool:
         recent = [t for t in self.fails.get(key, []) if now - t < LOCK_SECONDS]
-        self.fails[key] = recent
-        return len(recent) >= MAX_FAILS
+        if recent:
+            self.fails[key] = recent
+        else:
+            self.fails.pop(key, None)
+        return len(recent) >= limit
 
     def fail(self, key: str, now: float) -> None:
         self.fails.setdefault(key, []).append(now)

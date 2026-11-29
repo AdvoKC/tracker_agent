@@ -603,3 +603,23 @@ def test_other_meters_coordinator_cannot_decide(
     with factory() as s:
         item = s.get(NewsItem, world["pending"])
         assert item is not None and item.state == "pending"
+
+
+def test_evidence_card_leads_with_the_real_search_title_and_flags_unlisted_sites(
+    client: TestClient, factory: sessionmaker[Session], world: dict[str, Any]
+) -> None:
+    with factory() as s:
+        add_pending(
+            s,
+            world["promise"],
+            url="https://someblog.com.ng/story",
+            outlet="Nigerian site (someblog.com.ng)",
+            headline="AI wording of the story",
+            search_title="Real headline from the search engine",
+        )
+        s.commit()
+    login(client, "amina@x.ng")
+    page = client.get("/evidence").text
+    assert "Real headline from the search engine" in page
+    assert "AI&#39;s headline: AI wording of the story" in page or "AI's headline" in page
+    assert "unlisted site" in page and "AI summary (check it against the article)" in page

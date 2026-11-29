@@ -27,6 +27,7 @@ with a reason. Nothing is written from a news item until a coordinator accepts i
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -34,6 +35,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from promise_monitor.config import NewsConfig, NewsSourcesConfig, Outlet
@@ -198,7 +200,7 @@ def _reject_reason(
         return "future_date"
     if not r.get("is_concrete_development"):
         return "not_concrete"
-    if float(r.get("relevance", 0)) < cfg.min_relevance:
+    if relevance_of(r) < cfg.min_relevance:
         return "low_relevance"
     return None
 
@@ -369,6 +371,20 @@ def run_news_scout(
     return result
 
 
+def relevance_of(r: object) -> float:
+    """The model's relevance score, 0.0 when missing, non-numeric or not finite."""
+    try:
+        v = float(r.get("relevance", 0) or 0) if isinstance(r, dict) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) else 0.0
+
+
+def _txt(value: object, limit: int) -> str:
+    """Model output as safe text: NUL removed (Postgres rejects it), length bounded."""
+    return ("" if value is None else str(value)).replace("\x00", "")[:limit]
+
+
 def _store_results(
     session: Session,
     output: dict[str, Any],
@@ -407,13 +423,7 @@ def _store_results(
         )
     )
 
-    def _relevance(r: object) -> float:
-        try:
-            return float(r.get("relevance", 0) or 0) if isinstance(r, dict) else 0.0
-        except (TypeError, ValueError):
-            return 0.0
-
-    for r in sorted(raw_results, key=_relevance, reverse=True):
+    for r in sorted(raw_results, key=relevance_of, reverse=True):
         if not isinstance(r, dict):
             continue
         c = refs.get(str(r.get("promise_ref", "")).strip())
@@ -440,27 +450,32 @@ def _store_results(
         if reason is None and accepted_per_promise[c.promise_id] >= cfg.max_results_per_promise:
             reason = "over_limit"
 
-        outlet = allowed_outlet(url, sources) or str(r.get("outlet", ""))[:128]
+        outlet = allowed_outlet(url, sources) or _txt(r.get("outlet"), 128)
         item = NewsItem(
             run_id=run_id,
             promise_id=c.promise_id,
             meter_id=c.meter_id,
             url=url,
             outlet=outlet,
-            headline=str(r.get("headline", ""))[:500],
+            headline=_txt(r.get("headline"), 500),
             published_date=published,
-            summary=str(r.get("summary", ""))[:1000],
-            development_type=str(r.get("development_type", ""))[:64] or None,
+            summary=_txt(r.get("summary"), 1000),
+            development_type=_txt(r.get("development_type"), 64) or None,
             is_concrete=bool(r.get("is_concrete_development")),
-            relevance=float(r.get("relevance", 0) or 0),
+            relevance=relevance_of(r),
             search_grounded=url in grounding,
-            search_title=grounding.get(url),
+            search_title=_txt(grounding.get(url), 500) or None,
             state="rejected" if reason else "pending",
             reject_reason=reason,
             found_at=now,
         )
-        session.add(item)
-        session.flush()
+        try:  # one malformed result must never roll back the whole stage
+            with session.begin_nested():
+                session.add(item)
+        except (SQLAlchemyError, ValueError) as exc:
+            log.warning("news_item_store_failed", url=url, error=type(exc).__name__)
+            result.rejected["store_failed"] = result.rejected.get("store_failed", 0) + 1
+            continue
         if reason:
             result.rejected[reason] = result.rejected.get(reason, 0) + 1
             continue

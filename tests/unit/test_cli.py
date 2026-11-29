@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import pytest
 from typer.testing import CliRunner
 
@@ -48,3 +50,25 @@ def test_db_check_without_url_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     result = runner.invoke(app, ["db-check"])
     assert result.exit_code == 1
     assert "PM_DATABASE_URL" in result.output
+
+
+def test_daily_run_alerts_when_the_lock_stays_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    import typer
+
+    from promise_monitor import cli
+
+    @contextmanager
+    def busy(_engine: object) -> Iterator[bool]:
+        yield False
+
+    monkeypatch.setattr(cli, "run_lock", busy)
+    monkeypatch.setattr(cli, "DAILY_LOCK_WAIT_SECONDS", 0)
+    import time
+
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    told: list[str] = []
+    with pytest.raises(typer.Exit) as exc, cli._exclusive_daily(None, lambda: told.append("x")):  # type: ignore[arg-type]
+        raise AssertionError("must not run while the lock is held")
+    assert exc.value.exit_code == 0 and told == ["x"]

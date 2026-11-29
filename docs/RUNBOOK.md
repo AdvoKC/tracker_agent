@@ -21,7 +21,7 @@ The stages of a run, in order (each is isolated: one failing doesn't stop the re
 
 The run never writes an update by itself. A coordinator accepts a piece of evidence on the Evidence page; that starts a `write_update` job (`promise-monitor write-update --group ID`) which drafts it (≤100 words, QA-checked) into **Drafts** for approval.
 
-Only one writing command can run at a time, enforced by a Postgres advisory lock. If the timer fires while you're running something by hand, the run exits 0 with "lock held; skipping".
+Only one writing command can run at a time, enforced by a Postgres advisory lock. If the timer fires while something else holds it, the run waits up to 30 minutes; if it's still busy, it emails the admin "SKIPPED" and exits 0.
 
 ## Daily checks (2 minutes)
 
@@ -58,6 +58,7 @@ Only one writing command can run at a time, enforced by a Postgres advisory lock
 | Accepted evidence shows "not written (failed)" | Claude was unavailable or the login expired when the job ran | Fix the login if needed, then "Try again" on the Evidence page. |
 | Too much irrelevant evidence from one site | A low-quality site on `*.ng` | Add its domain to `blocked` in `config/news_sources.yaml` (editorial decision: note it in the PR). |
 | CRASH email | Database down, disk full, or a bug | `journalctl --user -u promise-monitor.service -n 200`. Fix the cause, then run by hand (below). |
+| `[promise-monitor] SKIPPED: daily run (lock held)` | A manual command or dashboard job held the run lock for 30 minutes | Check Jobs on the dashboard and `ps -ef \| grep promise-monitor`. A stuck job is killed (whole process group) after 3 hours. Run by hand once it's free. |
 | No email at all | SMTP not configured, or the Gmail App Password was revoked | `uv run promise-monitor notify-test`. |
 
 ## Manual operations
@@ -106,7 +107,8 @@ uv run promise-monitor dashboard           # then open http://localhost:8800
 - **Leave cover:** open the meter → "Grant temporary access" → choose the coordinator, the From/Until times (WAT) and a reason. Access starts and ends by itself, and the cover also receives that meter's digest. "Revoke" ends it early.
 - **Search context:** set it per meter: names and aliases, search terms, exclude terms, and (superadmin only) extra local outlets. It takes effect from the next run. Every change appears in the Audit log.
 - **Sessions:** signing in lasts at most 12 hours. Changing your password signs out every other browser; a superadmin's password reset or role change signs that person out everywhere. One-time passwords are shown on the page once and are never stored in the browser.
-- **Binding:** the dashboard refuses to listen on every interface (`0.0.0.0`/`::`). On the VPS keep it on 127.0.0.1 with the HTTPS proxy on the same host (the login throttle relies on that), and use a `PM_DASHBOARD_SECRET` of 32+ random characters.
+- **Binding:** the dashboard refuses to listen on every interface (`0.0.0.0`/`::`). On the VPS keep it on 127.0.0.1 with the HTTPS proxy on the same host, and use a `PM_DASHBOARD_SECRET` of 32+ random characters. If the proxy is on another machine, set `PM_DASHBOARD_PROXY_IPS` to its address (never `*`) so the login throttle sees real client IPs.
+- **Login throttle:** 5 wrong passwords from one address for one account block that address for that account for 15 minutes; 20 from one address (any accounts) block that address; an account only locks for everyone after 50 failures from many addresses. Every failed login is in the Audit log (`user.login_failed`, with the email tried and the IP).
 - **File permissions:** keep `.env` at mode 600 (`chmod 600 .env`). Logs are created owner-only, and the systemd units run with `UMask=0077`; re-run `scripts/install_timer.sh` after updating so the units pick that up.
 - **Someone locked out:** 5 wrong passwords lock that email for 15 minutes. A superadmin can "Reset password" to issue a new one-time password.
 - **On the VPS (later):** run it behind an HTTPS reverse proxy (Caddy or nginx), set `PM_DASHBOARD_HTTPS=true`, and start it with `--host` set to the proxy-facing address. The CLI refuses a non-local address otherwise.

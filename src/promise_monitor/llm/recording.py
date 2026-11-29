@@ -6,6 +6,7 @@ import hashlib
 import time
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -55,8 +56,8 @@ class RecordingLLMClient:
                 subject_id=request.subject_id,
                 model=resp.model if resp else None,
                 prompt_sha256=prompt_sha,
-                output=output,
-                error=error,
+                output=_no_nul(output),
+                error=error.replace("\x00", "") if error else None,
                 latency_ms=latency_ms,
                 cost_usd=resp.cost_usd if resp else None,
                 ok=error is None,
@@ -64,3 +65,14 @@ class RecordingLLMClient:
             )
         )
         self._session.flush()
+
+
+def _no_nul(value: Any) -> Any:
+    """Postgres JSONB/text reject NUL: strip it from every string in model output."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {_no_nul(k): _no_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_no_nul(v) for v in value]
+    return value

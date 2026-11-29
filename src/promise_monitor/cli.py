@@ -7,8 +7,9 @@ and say which phase implements them, so cron never silently "succeeds".
 from __future__ import annotations
 
 import json
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated
@@ -77,13 +78,35 @@ def _effective(engine: Engine, cfg: AppConfig) -> AppConfig:
 
 
 @contextmanager
-def _exclusive(engine: Engine, *, quiet_skip: bool = False) -> Iterator[None]:
-    """One writer at a time (cron run vs manual commands). Busy → exit 0 (run) or 3."""
+def _exclusive(engine: Engine) -> Iterator[None]:
+    """One writer at a time (manual commands and jobs). Busy → exit 3."""
     with run_lock(engine) as acquired:
         if not acquired:
             typer.echo("another promise-monitor command is running (lock held); skipping", err=True)
-            raise typer.Exit(code=0 if quiet_skip else 3)
+            raise typer.Exit(code=3)
         yield
+
+
+DAILY_LOCK_WAIT_SECONDS, DAILY_LOCK_POLL_SECONDS = 30 * 60, 60
+
+
+@contextmanager
+def _exclusive_daily(engine: Engine, on_busy: Callable[[], None]) -> Iterator[None]:
+    """The daily run waits (up to 30 min) for a manual command or job to finish. If the lock
+    is still held, the admin is told: a stuck job must never silently skip daily runs."""
+    deadline = time.monotonic() + DAILY_LOCK_WAIT_SECONDS
+    while True:
+        with run_lock(engine) as acquired:
+            if acquired:
+                yield
+                return
+        if time.monotonic() >= deadline:
+            typer.echo(
+                "another promise-monitor command held the lock for 30 min; skipped", err=True
+            )
+            on_busy()
+            raise typer.Exit(code=0)
+        time.sleep(DAILY_LOCK_POLL_SECONDS)
 
 
 @app.command()
@@ -162,9 +185,20 @@ def run(
         box = token_box(settings)
     except ValueError as exc:
         typer.echo(f"submissions: {exc}; status checks skipped", err=True)
+
+    def busy_alert() -> None:
+        if settings.admin_email and not no_email:
+            mailer.send(
+                [settings.admin_email],
+                "[promise-monitor] SKIPPED: daily run (lock held)",
+                "Another promise-monitor command or dashboard job held the run lock for 30 "
+                "minutes, so today's run was skipped.\n\nCheck the dashboard's Jobs page and "
+                "`ps -ef | grep promise-monitor`; a stuck job is killed after 3 hours.",
+            )
+
     with (
         PromiseTrackerClient(cfg.tunables.api, contact=settings.admin_email) as api,
-        _exclusive(engine, quiet_skip=True),
+        _exclusive_daily(engine, busy_alert),
         make_session_factory(engine)() as session,
     ):
         deps = PipelineDeps(
@@ -823,6 +857,9 @@ def dashboard(
             err=True,
         )
         raise typer.Exit(code=1)
+    if "*" in settings.dashboard_proxy_ips:
+        typer.echo("PM_DASHBOARD_PROXY_IPS must list the proxy's address, never '*'", err=True)
+        raise typer.Exit(code=1)
     strong = len(settings.dashboard_secret or "") >= 32
     if not local and not (settings.dashboard_https and strong):
         typer.echo(
@@ -851,6 +888,7 @@ def dashboard(
         port=port,
         log_level="warning",
         proxy_headers=settings.dashboard_https,
+        forwarded_allow_ips=settings.dashboard_proxy_ips,
         server_header=False,
     )
 

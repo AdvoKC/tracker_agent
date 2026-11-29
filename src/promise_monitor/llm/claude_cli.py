@@ -81,9 +81,10 @@ class ClaudeCLIClient:
         ]
         if tools:
             args += ["--allowedTools", tools]
-        # "--" ends option parsing: variadic flags like --allowedTools would otherwise
-        # swallow the prompt (found live 2026-11-17).
-        return [*args, "--", request.user]
+        # The prompt (news text, coordinator briefs) goes on STDIN, not argv: argv is
+        # readable by every local user (/proc/*/cmdline) and capped at 128 KB per argument.
+        # With no positional argument, variadic flags can't swallow it either.
+        return args
 
     def run(self, request: LLMRequest) -> LLMResponse:
         last: LLMError | None = None
@@ -106,7 +107,7 @@ class ClaudeCLIClient:
             proc = self._runner(
                 self.argv(request),
                 cwd=self._workdir,
-                stdin=subprocess.DEVNULL,
+                input=request.user,
                 capture_output=True,
                 text=True,
                 timeout=self._cfg.timeout_seconds,
