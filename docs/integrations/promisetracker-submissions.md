@@ -1,6 +1,6 @@
 # Promise Tracker agent-updates API: contract for the backend team
 
-**Status:** proposal v2.1, 2026-11-27 (v1 of 2026-11-19 sent updates to a review queue; v2 forbade ratings; both superseded). Nothing here exists on `admin.promisetracker.ng` yet as far as we know. Spec owner: PRD §8d (P12). **Laravel implementation guide:** [`promisetracker-submissions-laravel.md`](promisetracker-submissions-laravel.md).
+**Status:** v2.1, 2026-11-27 (v1 of 2026-11-19 sent updates to a review queue; v2 forbade ratings; both superseded). **Implemented 2026-11-30** on branch `agent-updates-api` of `AdvoKC/promise_tracker`, not yet deployed: see the [deploy runbook](promisetracker-agent-updates-deploy.md). Keys belong to Promise Tracker admin accounts, and their meters are chosen when the key is issued. Spec owner: PRD §8d (P12). **Laravel implementation guide:** [`promisetracker-submissions-laravel.md`](promisetracker-submissions-laravel.md).
 
 ## Why
 
@@ -174,6 +174,8 @@ An editor unpublishing an agent update in the admin follows the same rating rule
 If it's easy, add `"agent_update": true` (or the `external_ref`) to each `updates[]` entry on `/view/promise/{id}` that came from this API. It would let us show it on our side without an extra call. Not required.
 
 ## Open questions for the backend team
+
+*Answered while implementing (2026-11-30):* only Super Administrators issue and revoke keys (admin page or `php artisan pt:token:issue`), and every issue and revoke is logged. `previous_status` is compared with `last_published_status`, falling back to `status`.
 
 *Answered from your data (tell us if wrong):*
 - The closing line stays, as plain text with no self-link.

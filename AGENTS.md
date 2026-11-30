@@ -11,7 +11,7 @@ On demand (dashboard): `Evidence: Accept → write_update job: read link → Wri
 
 ## Current phase
 
-**P13 (simplified evidence flow, PRD §8e) built on branch `simplify-evidence-flow`** (off `p12-promisetracker-submissions`). The v1 Classifier, Verifier LLM passes, Editor, Google Sheets queue, static site and shadow mode are removed. The system runs daily at 08:00 WAT from a systemd user timer. Operations: `docs/RUNBOOK.md`. P12 (Promise Tracker submissions) is built against a fake backend; `submissions.enabled: false` until the backend endpoints exist (contract: `docs/integrations/promisetracker-submissions.md`). Next (optional): P9 hardening. Build by PRD §8 phases, **one phase per branch**. Don't start a phase until the previous one's exit criteria pass. Pipeline CLI commands exit with code 2 until their phase lands.
+**P13 (simplified evidence flow, PRD §8e) built on branch `simplify-evidence-flow`** (off `p12-promisetracker-submissions`). The v1 Classifier, Verifier LLM passes, Editor, Google Sheets queue, static site and shadow mode are removed. The system runs daily at 08:00 WAT from a systemd user timer. Operations: `docs/RUNBOOK.md`. P12 (Promise Tracker submissions): our side is built; the backend endpoints are implemented on branch `agent-updates-api` of `AdvoKC/promise_tracker` but not deployed, so `submissions.enabled: false` until the deploy runbook passes (`docs/integrations/promisetracker-agent-updates-deploy.md`; contract: `docs/integrations/promisetracker-submissions.md`). Next (optional): P9 hardening. Build by PRD §8 phases, **one phase per branch**. Don't start a phase until the previous one's exit criteria pass. Pipeline CLI commands exit with code 2 until their phase lands.
 
 ## Stack
 

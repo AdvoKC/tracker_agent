@@ -1,6 +1,6 @@
 # Promise Tracker agent updates: Laravel implementation guide
 
-**For:** the Promise Tracker backend team. **Implements:** [`promisetracker-submissions.md`](promisetracker-submissions.md) (the contract). **Status:** draft v2.1, 2026-11-27 (updates are published live and may change the rating, as admin updates do; the v1 review-queue design of 2026-11-20 is superseded).
+**For:** the Promise Tracker backend team. **Implements:** [`promisetracker-submissions.md`](promisetracker-submissions.md) (the contract). **Status:** implemented 2026-11-30 on branch `agent-updates-api` of `AdvoKC/promise_tracker`. The real code differs where this draft says ADAPT; see the [deploy runbook](promisetracker-agent-updates-deploy.md) for what was built and how to deploy it. Draft v2.1, 2026-11-27 (updates are published live and may change the rating, as admin updates do; the v1 review-queue design of 2026-11-20 is superseded).
 
 This is a starting point, not drop-in code. We haven't seen your codebase, so every place that touches your existing models is marked **ADAPT**. Those are the `Promise`, `PromiseUpdate` and `Meter` models, their column names, and how a promise belongs to a meter. The rest (tokens, middleware, endpoints, errors) can be used largely as written. It targets Laravel 11+ and PHP 8.2+.
 
