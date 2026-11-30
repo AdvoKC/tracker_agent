@@ -3,8 +3,10 @@
 URLs come from the tracker's evidence HTML and from LLM output, so they are untrusted:
 - only http(s) on ports 80/443, never an https → http downgrade; every hop (including
   redirects) must resolve to a PUBLIC address — no localhost, private, link-local, reserved,
-  NAT64 or IPv4-embedding ranges — AND the address we actually connected to is re-checked
-  before reading the body (closes DNS rebinding between the check and the connect);
+  NAT64 or IPv4-embedding ranges. The connection is PINNED: the socket is opened to an
+  address the guard itself just resolved and approved (TLS SNI and the Host header keep the
+  real name), so DNS rebinding can't send even one request to an internal host. The peer
+  address is re-checked before the body is read as a second layer;
 - an overall deadline per fetch (a slow-drip server can't hold the run lock);
 - at most ``max_redirects`` hops, ``timeout`` per request, ``max_bytes`` read per response;
 - at most one request per ``per_host_interval`` seconds per host;
@@ -23,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 
 from promise_monitor.config import FetchConfig
@@ -64,6 +67,73 @@ def is_public_host(host: str, resolver: Resolver) -> bool:
     except (OSError, UnicodeError, ValueError):
         return False
     return bool(addrs) and all(is_public_ip(a) for a in addrs)
+
+
+class UnsafeAddress(httpcore.ConnectError):
+    """Raised by the pinned backend instead of connecting to a non-public address."""
+
+
+class PinnedBackend(httpcore.NetworkBackend):
+    """Resolves each host with the guard's resolver and connects only to an approved address.
+
+    The check and the connect use the same resolution, so there is no window for DNS
+    rebinding. httpcore still uses the origin's host name for TLS (SNI, certificate check)
+    and the request keeps its Host header: only the socket's target address is pinned.
+    """
+
+    def __init__(self, resolver: Resolver, inner: httpcore.NetworkBackend | None = None) -> None:
+        self._resolver = resolver
+        self._inner = inner or httpcore.SyncBackend()
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        if port not in (80, 443):
+            raise UnsafeAddress("non-standard port")
+        try:
+            addrs = self._resolver(host)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise httpcore.ConnectError(type(exc).__name__) from exc
+        if not addrs or not all(is_public_ip(a) for a in addrs):
+            raise UnsafeAddress("non-public address")
+        last: Exception = httpcore.ConnectError("no address")
+        for addr in addrs:
+            try:
+                return self._inner.connect_tcp(
+                    addr.split("%")[0], port, timeout, local_address, socket_options
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last = exc
+        raise last
+
+    def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options: Any = None
+    ) -> httpcore.NetworkStream:
+        raise UnsafeAddress("unix sockets are not allowed")
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
+def pinned_transport(resolver: Resolver) -> httpx.HTTPTransport:
+    """An httpx transport whose sockets go only to addresses the guard approved.
+    (Passing a transport also turns off httpx's environment proxies: a proxy would be the
+    pinned peer, not the source.)"""
+    transport = httpx.HTTPTransport()
+    transport._pool = httpcore.ConnectionPool(  # httpx has no public network_backend option
+        ssl_context=httpx.create_ssl_context(),
+        network_backend=PinnedBackend(resolver),
+    )
+    return transport
+
+
+def _is_unsafe(exc: BaseException) -> bool:
+    return isinstance(exc, UnsafeAddress) or isinstance(exc.__cause__, UnsafeAddress)
 
 
 def _decoder(encoding: str) -> Any:
@@ -129,7 +199,7 @@ class SafeFetcher:
             },
             timeout=cfg.timeout_seconds,
             follow_redirects=False,  # we follow manually so every hop is checked
-            transport=transport,
+            transport=transport if transport is not None else pinned_transport(resolver),
         )
 
     def close(self) -> None:
@@ -218,6 +288,10 @@ class SafeFetcher:
             except (httpx.InvalidURL, httpx.DecodingError, ValueError, zlib.error) as exc:
                 return FetchResult(url, current, "broken", None, None, b"", type(exc).__name__)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if _is_unsafe(exc):
+                    return FetchResult(
+                        url, current, "unsafe", None, None, b"", "non-public address"
+                    )
                 if attempt + 1 < attempts:
                     self._sleep(2.0 * (attempt + 1))
                     continue

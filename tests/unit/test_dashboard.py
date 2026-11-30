@@ -449,3 +449,20 @@ def test_one_attacker_cannot_lock_the_owner_out_and_failures_are_audited(
     with factory() as s:
         row = s.scalars(select(AuditLog).where(AuditLog.action == "user.login_failed")).one()
         assert row.entity_id == str(world["admin"]) and row.user_id is None
+
+
+def test_logout_revokes_a_copied_session_cookie(
+    app_client: TestClient, world: dict[str, uuid.UUID]
+) -> None:
+    """Sessions are signed cookies; logout must still end a copy taken before it."""
+    login(app_client, "admin@x.ng")
+    stolen = str(app_client.cookies.get("pm_session"))
+    assert app_client.get("/overview").status_code == 200
+    app_client.post("/logout", data={"csrf": csrf(app_client, "/overview")})
+    app_client.cookies.clear()
+    app_client.cookies.set("pm_session", stolen)
+    r = app_client.get("/overview", follow_redirects=False)
+    assert r.status_code in (302, 303, 307) and r.headers["location"].endswith("/login")
+    app_client.cookies.clear()
+    login(app_client, "admin@x.ng")  # a fresh login still works
+    assert app_client.get("/overview").status_code == 200

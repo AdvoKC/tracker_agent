@@ -5,12 +5,13 @@ import json
 from collections.abc import Callable
 from datetime import date
 
+import httpcore
 import httpx
 import pytest
 
 from promise_monitor.config import FetchConfig, load_app_config
 from promise_monitor.domain.extract import extract, extract_html, parse_iso_date
-from promise_monitor.domain.fetch import SafeFetcher, is_public_host
+from promise_monitor.domain.fetch import PinnedBackend, SafeFetcher, UnsafeAddress, is_public_host
 from promise_monitor.llm.claude_cli import parse_cli_output
 from tests.conftest import REPO_ROOT
 
@@ -292,3 +293,53 @@ def test_compressed_pages_are_decoded_and_bombs_are_capped(vcfg: FetchConfig) ->
         [],
     ).fetch("https://news.example/a")
     assert res.status == "ok" and len(res.body) <= vcfg.max_bytes
+
+
+# ----------------------------------------------------------------------------- pinning
+
+
+class _RecordingBackend(httpcore.NetworkBackend):
+    def __init__(self) -> None:
+        self.hosts: list[str] = []
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: object = None,
+    ) -> httpcore.NetworkStream:
+        self.hosts.append(host)
+        raise httpcore.ConnectError("refused (test)")
+
+
+def test_dns_rebinding_never_reaches_the_internal_address(vcfg: FetchConfig) -> None:
+    """The guard's check sees a public address; the next lookup (the connect) returns an
+    internal one. The pinned backend refuses before any socket is opened."""
+    answers = iter([["93.184.216.34"], ["127.0.0.1"], ["127.0.0.1"], ["127.0.0.1"]])
+    inner = _RecordingBackend()
+    fetcher = SafeFetcher(
+        vcfg, "AdvoKC-PromiseMonitor/1.0", resolver=lambda h: next(answers), sleep=lambda s: None
+    )
+    pool = fetcher._http._transport._pool  # type: ignore[attr-defined]
+    pool._network_backend._inner = inner
+    res = fetcher.fetch("https://rebind.example/a")
+    assert res.status == "unsafe" and res.error == "non-public address"
+    assert inner.hosts == []
+
+
+def test_pinned_backend_connects_to_the_approved_ip_only() -> None:
+    inner = _RecordingBackend()
+    backend = PinnedBackend(lambda h: ["93.184.216.34", "93.184.216.35"], inner)
+    with pytest.raises(httpcore.ConnectError):
+        backend.connect_tcp("news.example", 443)
+    assert inner.hosts == ["93.184.216.34", "93.184.216.35"]  # IPs, never the name
+    mixed = PinnedBackend(lambda h: ["93.184.216.34", "10.0.0.5"], inner)
+    with pytest.raises(UnsafeAddress):
+        mixed.connect_tcp("news.example", 443)
+    with pytest.raises(UnsafeAddress):
+        PinnedBackend(lambda h: ["93.184.216.34"], inner).connect_tcp("news.example", 8080)
+    with pytest.raises(UnsafeAddress):
+        PinnedBackend(lambda h: ["93.184.216.34"], inner).connect_unix_socket("/run/x.sock")
+    assert len(inner.hosts) == 2

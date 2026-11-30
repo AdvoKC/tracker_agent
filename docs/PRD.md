@@ -752,7 +752,7 @@ Each phase ends with passing tests and a short demo. One phase at a time.
 **Data:** `users` (scrypt password hashes), `meter_assignments` (primary or temporary, with window, reason, granted_by, revoked_at), `meter_settings`, and an append-only `audit_log` (who, when, before → after) for every dashboard change.
 
 **Security:**
-- signed session cookie (HttpOnly, SameSite=Strict, Secure under HTTPS), 8-hour lifetime, new session on login;
+- signed session cookie (HttpOnly, SameSite=Strict, Secure under HTTPS), 8-hour lifetime, new session on login; logout, a password change or reset and a role change revoke every earlier cookie of that user server-side (`users.session_epoch` in the session fingerprint, migration 0017);
 - CSRF token on every form; strict CSP (same-origin script and style only, nothing inline; JS is progressive enhancement); no framing; no caching; API docs disabled;
 - lockout after 5 failures for 15 minutes; new users get a one-time password they must change;
 - **the server refuses non-local binding without HTTPS and a secret.**
@@ -899,7 +899,7 @@ Each phase ends with passing tests and a short demo. One phase at a time.
 | R-T9 | Cost | News Scout web searches use subscription quota (about $0.3 equivalent per 10-promise call) | Trimmed CLI calls (~1k-token system prompt), batching, a calls-per-run cap with rotation, `news.enabled` switch; usage is visible in `llm_calls.cost_usd` |
 | R-E5 | Editorial | The News Scout invents or misdates a URL, or uses a partisan source | Allowlist enforced in code; full dates only; **URL must appear in the raw search-tool results** (grounding); audit of `search_queries`; Verifier fetch, date check and relevance; coordinator approval |
 | R-T10 | Technical/Ethical | About half the outlets block our honest User-Agent | Never spoof a browser. Confirm blocked URLs from raw search results and label them `verified_partial` so the coordinator sees it |
-| R-T11 | Security | Fetching untrusted URLs (SSRF) | SafeFetcher: http(s) only, a public-IP check on every redirect hop, byte, time and redirect caps |
+| R-T11 | Security | Fetching untrusted URLs (SSRF) | SafeFetcher: http(s) on ports 80/443 only, a public-IP check on every redirect hop, the socket pinned to the approved address (no DNS rebinding), byte, time and redirect caps |
 | R-E6 | Editorial | One story produces several near-duplicate articles across promises | Each URL is accepted for one promise only (highest relevance; earlier runs win) |
 | R-T12 | Security | Formula injection through article text in Sheets; a leaked service-account key | RAW writes only; the key lives outside the repo (`~/.config/promise-monitor`, mode 600, `*.service-account.json` git-ignored); the account has no project roles and can reach only the sheets shared with it |
 | R-S1 | Security | Dashboard exposure or account takeover would let someone steer a meter's news search | Local-only by default, and the server refuses public binding without HTTPS; scrypt hashes; lockout; CSRF; strict CSP; least privilege (coordinators see only assigned meters; outlets are superadmin-only); full audit log |

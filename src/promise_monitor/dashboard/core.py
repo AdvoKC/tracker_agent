@@ -124,9 +124,10 @@ def flash(request: Request, kind: str, msg: str) -> None:
 
 
 def session_fingerprint(user: User) -> str:
-    """Changes whenever the password or role changes: older sessions then stop working
-    (logout everywhere on password change, admin reset or role change)."""
-    raw = f"{user.user_id}|{user.password_hash}|{user.role}".encode()
+    """Changes whenever the password, the role or the session epoch changes: older sessions
+    then stop working (logout everywhere on logout, password change, admin reset or role
+    change). Cookies are stateless, so this is what revokes them."""
+    raw = f"{user.user_id}|{user.password_hash}|{user.role}|{user.session_epoch or 0}".encode()
     return hashlib.sha256(raw).hexdigest()[:32]
 
 

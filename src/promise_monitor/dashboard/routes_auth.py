@@ -13,6 +13,7 @@ from promise_monitor.dashboard.core import (
     EMAIL_FAILS,
     IP_FAILS,
     MAX_FAILS,
+    RedirectError,
     current_user,
     db,
     field_str,
@@ -83,8 +84,16 @@ async def login(request: Request, s: Session = Depends(db)) -> Response:
 
 
 @router.post("/logout")
-async def logout(request: Request) -> Response:
+async def logout(request: Request, s: Session = Depends(db)) -> Response:
     await form(request)
+    try:
+        user = current_user(request, s)
+    except RedirectError:
+        user = None  # already invalid: nothing to revoke
+    if user is not None:
+        # Revoke server-side too: a copy of this cookie must not outlive the logout.
+        user.session_epoch = (user.session_epoch or 0) + 1
+        s.commit()
     request.session.clear()
     return RedirectResponse("/login", status_code=303)
 
