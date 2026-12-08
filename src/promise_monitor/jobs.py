@@ -1,4 +1,5 @@
-"""Background operations started from the dashboard (superadmin; coordinators: briefs only).
+"""Background operations started from the dashboard (superadmin; coordinators: writing an
+update and searching news for one promise, on meters they can see).
 
 Only a fixed whitelist of commands can run; targets must be UUIDs of existing rows, so no
 user text ever reaches a command line. Each job runs ``uv run promise-monitor …`` as a
@@ -16,16 +17,16 @@ import subprocess
 import threading
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from promise_monitor import access
 from promise_monitor.access import AccessError
-from promise_monitor.config import PROJECT_ROOT
-from promise_monitor.db.models import Article, ArticleGroup, Job, Meter, User
+from promise_monitor.config import PROJECT_ROOT, NewsConfig
+from promise_monitor.db.models import Article, ArticleGroup, Job, Meter, PromiseIndex, User
 from promise_monitor.logging_setup import get_logger
 
 log = get_logger(__name__)
@@ -42,6 +43,11 @@ KINDS: dict[str, tuple[str, Callable[[str], list[str]], type | None]] = {
         lambda t: ["monitor", "--meter", t, "--no-full"],
         Meter,
     ),
+    "news_scan_promise": (
+        "Search news for this promise",
+        lambda t: ["news-scan", "--promise", t],
+        PromiseIndex,
+    ),
     "redraft_article": ("Redraft this article", lambda t: ["redraft", "--article", t], Article),
     "write_update": (
         "Write the update",
@@ -50,7 +56,10 @@ KINDS: dict[str, tuple[str, Callable[[str], list[str]], type | None]] = {
     ),
 }
 # Kinds a coordinator may start, for a target on a meter they can currently see.
-COORDINATOR_KINDS = frozenset({"write_update"})
+COORDINATOR_KINDS = frozenset({"write_update", "news_scan_promise"})
+# Kinds that spend Claude quota on a person's click: capped per person and per promise.
+SEARCH_KIND = "news_scan_promise"
+SEARCH_UNCOUNTED = ("busy", "lost")  # never reached Claude (lock busy / dashboard restarted)
 OUTPUT_TAIL = 8000
 
 Launcher = Callable[[list[str], Path], tuple[int, str]]
@@ -102,7 +111,10 @@ def start_job(
     launcher: Launcher = default_launcher,
     cwd: Path = PROJECT_ROOT,
     wait: bool = False,
+    news: NewsConfig | None = None,
 ) -> uuid.UUID:
+    """Start a whitelisted job. ``news`` (the effective config) is required for
+    ``news_scan_promise``: its on/off switch, per-person cap and per-promise cooldown."""
     if kind not in KINDS:
         raise AccessError("unknown operation")
     if kind not in COORDINATOR_KINDS:
@@ -132,6 +144,8 @@ def start_job(
         ).first()
         if active is not None:
             raise AccessError("that operation is already running")
+        if kind == SEARCH_KIND:
+            _check_search_limits(s, actor, target, now, news)
         job = Job(
             kind=kind,
             target=target,
@@ -169,3 +183,60 @@ def start_job(
     else:
         threading.Thread(target=work, name=f"job-{job_id}", daemon=True).start()
     return job_id
+
+
+def search_quota(session: Session, actor: User, now: datetime, news: NewsConfig) -> tuple[int, int]:
+    """(used, cap) of on-demand promise searches for ``actor`` in the last 24 hours."""
+    used = session.scalar(
+        select(func.count())
+        .select_from(Job)
+        .where(
+            Job.kind == SEARCH_KIND,
+            Job.requested_by == actor.user_id,
+            Job.created_at >= now - timedelta(hours=24),
+            Job.state.not_in(SEARCH_UNCOUNTED),
+        )
+    )
+    return used or 0, news.searches_per_user_per_day
+
+
+def search_ready_at(
+    session: Session, promise_id: uuid.UUID, now: datetime, news: NewsConfig
+) -> datetime | None:
+    """When the promise may next be searched on demand, or None if it may be now."""
+    last = session.scalar(
+        select(func.max(Job.created_at)).where(
+            Job.kind == SEARCH_KIND,
+            Job.target == str(promise_id),
+            Job.state.not_in(SEARCH_UNCOUNTED),
+        )
+    )
+    if last is None:
+        return None
+    last = last if last.tzinfo else last.replace(tzinfo=UTC)
+    ready = last + timedelta(minutes=news.search_cooldown_minutes)
+    return ready if ready > now else None
+
+
+def _check_search_limits(
+    session: Session, actor: User, target: str | None, now: datetime, news: NewsConfig | None
+) -> None:
+    if news is None or target is None:
+        raise AccessError("news search is not available here")
+    if not news.enabled:
+        raise AccessError("news searching is switched off (settings)")
+    idx = session.get(PromiseIndex, uuid.UUID(target))
+    meter = session.get(Meter, idx.meter_id) if idx is not None else None
+    if idx is None or not idx.present or meter is None:
+        raise AccessError("this promise is not on the tracker any more")
+    if meter.registry_status != "active" or meter.baseline_pending:
+        raise AccessError(
+            "this meter isn't searched yet (inactive, or waiting for its first refresh)"
+        )
+    used, cap = search_quota(session, actor, now, news)
+    if used >= cap:
+        raise AccessError(f"at most {cap} news searches per person per 24 hours")
+    if search_ready_at(session, uuid.UUID(target), now, news) is not None:
+        raise AccessError(
+            f"this promise was searched less than {news.search_cooldown_minutes} minutes ago"
+        )

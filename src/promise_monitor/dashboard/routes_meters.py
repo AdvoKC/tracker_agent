@@ -410,6 +410,7 @@ def promise_page(
         g.group_id: g for g in s.scalars(select(ArticleGroup).where(ArticleGroup.promise_id == pid))
     }
     status = str(latest.get("status") or "not_yet_rated")
+    search = _search_panel(s, user, ctx, pid, meter, idx.present)
     brief_events = [e for e in events if e.change_type == "coordinator_update"]
     names = {
         u.user_id: u.name
@@ -465,6 +466,7 @@ def promise_page(
             "statuses": STATUS_LABELS,
             "brief_limits": {"min": MIN_CHARS, "max": MAX_CHARS, "urls": MAX_URLS},
             "present": idx.present,
+            "search": search,
             "searched": ctx.local(
                 s.scalars(
                     select(NewsSearchState.last_searched_at).where(
@@ -474,6 +476,81 @@ def promise_page(
             ),
         },
     )
+
+
+def _search_panel(
+    s: Session, user: User, ctx: Any, pid: uuid.UUID, meter: Meter, present: bool
+) -> dict[str, Any]:
+    """State of the "Search news now" button: the latest on-demand search of this promise,
+    and why a new one can't start (switched off, cooldown, daily cap), if it can't."""
+    news = ctx.cfg(s).tunables.news
+    now = ctx.clock()
+    last = s.scalars(
+        select(Job)
+        .where(Job.kind == jobs.SEARCH_KIND, Job.target == str(pid))
+        .order_by(Job.created_at.desc())
+        .limit(1)
+    ).first()
+    used, cap = jobs.search_quota(s, user, now, news)
+    ready = jobs.search_ready_at(s, pid, now, news)
+    running = last is not None and last.state in ("queued", "running")
+    blocked = ""
+    if not present:
+        blocked = "This promise is no longer on the tracker."
+    elif not news.enabled:
+        blocked = "News searching is switched off in Settings."
+    elif meter.registry_status != "active" or meter.baseline_pending:
+        blocked = "This meter isn't searched yet (inactive, or waiting for its first refresh)."
+    elif running:
+        blocked = "A search is running."
+    elif used >= cap:
+        blocked = f"You've used all {cap} searches for the last 24 hours."
+    elif ready is not None:
+        blocked = f"Searched recently; you can search again after {ctx.local(ready, '%H:%M')}."
+    return {
+        "last": last,
+        "last_when": ctx.local(last.created_at) if last else "",
+        "running": running,
+        "blocked": blocked,
+        "left": max(cap - used, 0),
+        "cap": cap,
+        "lookback_days": news.lookback_days,
+    }
+
+
+@router.post("/promises/{promise_id}/search")
+async def search_news(
+    promise_id: str, request: Request, user: User = Depends(current_user), s: Session = Depends(db)
+) -> Response:
+    """On-demand News Scout for one promise: same search and code checks as the daily run;
+    results land under "Evidence to check" for the coordinator to accept or reject."""
+    ctx = get_ctx(request)
+    await form(request)  # CSRF
+    pid = to_uuid(promise_id)
+    idx = s.get(PromiseIndex, pid)
+    if idx is None:
+        raise NotFoundError
+    visible_meter(s, user, ctx, idx.meter_id)  # 404 for meters the user can't see
+    try:
+        jobs.start_job(
+            ctx.factory,
+            kind=jobs.SEARCH_KIND,
+            target=str(pid),
+            actor=user,
+            now=ctx.clock(),
+            launcher=ctx.launcher,
+            wait=ctx.jobs_wait,
+            news=ctx.cfg(s).tunables.news,
+        )
+        flash(
+            request,
+            "ok",
+            "Searching the news for this promise. Anything found appears under "
+            "'Evidence to check' in a minute or so.",
+        )
+    except AccessError as exc:
+        flash(request, "err", f"Couldn't search now: {exc}.")
+    return RedirectResponse(f"/promises/{pid}#news-search", status_code=303)
 
 
 @router.post("/promises/{promise_id}/brief")

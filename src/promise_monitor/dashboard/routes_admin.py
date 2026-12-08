@@ -406,6 +406,7 @@ async def start_job(
             now=ctx.clock(),
             launcher=ctx.launcher,
             wait=ctx.jobs_wait,
+            news=ctx.cfg(s).tunables.news,
         )
         flash(request, "ok", f"Started: {jobs.KINDS[kind][0]}. This page shows its progress.")
         return RedirectResponse(f"/admin/jobs/{jid}", status_code=303)

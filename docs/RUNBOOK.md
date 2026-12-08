@@ -69,6 +69,7 @@ systemctl --user start promise-monitor.service   # same, via systemd (logs to jo
 uv run promise-monitor run --no-email         # without sending email
 uv run promise-monitor monitor --meter <id>   # one meter
 uv run promise-monitor news-scan --meter <id> # search one meter's news now (~$0.1-0.3 per call)
+uv run promise-monitor news-scan --promise <id> # search one promise now (one call; same as the dashboard's "Search news now")
 uv run promise-monitor write-update --group <id>  # write an accepted item by hand (what the job runs)
 systemctl --user stop promise-monitor.timer   # pause daily runs
 systemctl --user start promise-monitor.timer  # resume

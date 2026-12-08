@@ -31,6 +31,21 @@
 </details>
 {% endif %}
 
+<section class="card" id="news-search">
+  <h2>{{ icon('searches', 'i sm') }} Search the news now</h2>
+  <p class="small muted">Runs the daily news search for this promise only, to catch a story that came out after this morning's run. It looks for news published since the promise's last Promise Tracker update or in the last {{ search.lookback_days }} days, whichever is more recent, from Nigerian outlets, with the same checks. Anything found appears under "Evidence to check" for you to accept or reject.</p>
+  {% if search.running %}<p class="muted small live" data-poll="6"><span class="spinner" aria-hidden="true"></span> Searching… this page refreshes itself.</p>
+  {% elif search.last %}<p class="small">Last on-demand search: {{ search.last_when }} · {% if search.last.state == 'done' %}finished{% elif search.last.state == 'busy' %}didn't run (the daily run was busy), try again{% else %}{{ search.last.state }}{% endif %}</p>{% endif %}
+  {% if search.blocked %}<p class="small muted">{{ search.blocked }}</p>
+  {% else %}
+  <form method="post" action="/promises/{{ pid }}/search" class="actions">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit" data-confirm="Search the news for this promise now? It uses one Claude web search.">{{ icon('searches', 'i sm') }}Search news now</button>
+    <span class="hint">{{ search.left }} of {{ search.cap }} searches left for you today</span>
+  </form>
+  {% endif %}
+</section>
+
 {% if pending %}
 <h2 class="section" id="evidence">Evidence to check <span class="count">{{ pending|length }}</span></h2>
 {% for n in pending %}{{ evidence_item(n, csrf, '/promises/' ~ pid ~ '#evidence') }}{% endfor %}

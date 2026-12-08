@@ -335,12 +335,15 @@ How it is applied:
   - Only a coordinator actively assigned to the meter, or a superadmin, can see or decide (404 otherwise).
 - **Writing an accepted item:** the link is fetched once (SafeFetcher, honest UA, cached `fetch.cache_days`) only to give the Writer the article text. A page that blocks our reader or is paywalled stays citable as `verified_partial` on the coordinator's word (and it is grounded in raw search hits). A dead link (404, unsafe, unsupported) is not citable; with no citable link the group is `needs_sources` and nothing is drafted. Then Writer → QA (§3.6 rules, in code) with up to 3 rewrites; no LLM editor pass. The draft lands in Drafts as `in_review` or `needs_attention`.
 - **Framing for the Writer:** report the news with attribution to the outlet, and state the current Promise Tracker rating unchanged. **Never imply the rating changed.**
+- **On demand: "Search news now" (added 2026-12-08, owner request).** For news that came out after the daily run, a coordinator (on a meter they're actively assigned to) or the superadmin can search one promise from its dashboard page.
+  - It is the whitelisted job `news_scan_promise` (`promise-monitor news-scan --promise ID`): exactly one call for that one promise, with the same prompt, cutoff and code-side gate as the daily run. There is no free text, so nothing a person types reaches the prompt or a command line. Results land under "Evidence to check" as `pending` (or `rejected` with a reason). The search marks the promise as searched for rotation.
+  - Each search spends Claude quota, so `jobs.start_job` enforces: `news.enabled`; the promise still on the tracker on an active, baselined meter; at most `news.searches_per_user_per_day` (10) per person per 24 h; and one search per promise per `news.search_cooldown_minutes` (60). A search that never reached Claude (`busy`: the run lock was held; `lost`) doesn't count. Both limits are dashboard-editable.
 - **Failure modes:**
   - A failed call is not marked as searched, so it goes first next run.
   - An auth failure stops scouting for the run and alerts the admin.
   - An empty result is normal.
 - **Usage (measured 2026-11-17):** one 10-promise call took about 15–30 s and used roughly 10–15 web searches, costing about $0.08–0.30 equivalent. 12 calls a day is about $1–4 equivalent per day and covers every promise roughly every 3 days.
-- **CLI:** `promise-monitor news-scan [--max-calls N] [--meter ID] [--dry-run]`, `promise-monitor write-update --group ID`.
+- **CLI:** `promise-monitor news-scan [--max-calls N] [--meter ID] [--promise ID] [--dry-run]`, `promise-monitor write-update --group ID`.
 
 **As built (P7, 2026-11-17; removed in v2, §8e):**
 - `publish_approved` moves only `approved` articles, and their group and events, to `published`.

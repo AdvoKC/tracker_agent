@@ -412,11 +412,21 @@ def news_scan(
     meter_filter: Annotated[
         str | None, typer.Option("--meter", help="Only search this meter's promises.")
     ] = None,
+    promise_filter: Annotated[
+        str | None,
+        typer.Option("--promise", help="Search only this promise (one call; dashboard button)."),
+    ] = None,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Search, then roll back DB writes.")
     ] = False,
 ) -> None:
     """Search Nigerian news for promises (Claude web search); store evidence for review."""
+    try:
+        only_meter = uuid.UUID(meter_filter) if meter_filter else None
+        only_promise = uuid.UUID(promise_filter) if promise_filter else None
+    except ValueError as exc:
+        typer.echo("invalid meter or promise id", err=True)
+        raise typer.Exit(code=1) from exc
     settings = get_settings()
     configure_logging(settings.log_dir, settings.log_level, console=False)
     cfg = load_app_config(settings.config_dir)
@@ -432,7 +442,8 @@ def news_scan(
 
     now = datetime.now(UTC)
     with _exclusive(engine), make_session_factory(engine)() as session:
-        run_row = Run(started_at=now, trigger="cli:news-scan" + (":dry-run" if dry_run else ""))
+        trigger = "cli:news-scan" + (":promise" if only_promise else "")
+        run_row = Run(started_at=now, trigger=trigger + (":dry-run" if dry_run else ""))
         session.add(run_row)
         session.flush()
         if not dry_run:
@@ -448,7 +459,8 @@ def news_scan(
             cfg=cfg.tunables.news,
             sources=cfg.news_sources,
             max_calls=max_calls,
-            meter_id=uuid.UUID(meter_filter) if meter_filter else None,
+            meter_id=only_meter,
+            promise_id=only_promise,
         )
         typer.echo(
             f"searched={scout.searched} calls={scout.calls} failed_calls={scout.failed_calls} "

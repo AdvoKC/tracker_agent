@@ -69,6 +69,22 @@ EDITABLE: tuple[Spec, ...] = (
         1,
     ),
     Spec(
+        "news.searches_per_user_per_day",
+        "On-demand news searches per person per day",
+        "int",
+        "'Search news now' on a promise page; each is one News Scout call.",
+        1,
+        50,
+    ),
+    Spec(
+        "news.search_cooldown_minutes",
+        "On-demand search cooldown (minutes)",
+        "int",
+        "A promise can be searched on demand at most once in this time.",
+        0,
+        1440,
+    ),
+    Spec(
         "review.stale_after_days",
         "Stale after (days)",
         "int",

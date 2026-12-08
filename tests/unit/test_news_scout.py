@@ -291,3 +291,41 @@ def test_hostile_model_output_is_stored_safely(baselined: Session, app_cfg: AppC
     assert {r.url for r in rows} >= {"https://punchng.com/a", "https://punchng.com/c"}
     assert all("\x00" not in (r.headline + (r.summary or "")) for r in rows)
     assert res.accepted >= 1  # the good one still made it
+
+
+def test_on_demand_search_covers_only_that_promise(baselined: Session, app_cfg: AppConfig) -> None:
+    """The dashboard's "Search news now": one call, one promise, even one that was searched
+    a moment ago by the daily run, and even when the daily budget is 0."""
+    scout(baselined, FakeLLM(default={"results": []}), app_cfg)  # daily run searched a batch
+    target = baselined.scalars(select(NewsSearchState.promise_id)).first()
+    assert target is not None
+    llm = FakeLLM({"results": [item()]})
+    res = run_news_scout(
+        baselined,
+        llm,
+        run_id=new_run(baselined),
+        now=NOW,
+        cfg=app_cfg.tunables.news.model_copy(update={"max_calls_per_run": 0}),
+        sources=app_cfg.news_sources,
+        promise_id=target,
+    )
+    assert res.calls == 1 and res.searched == 1 and res.accepted == 1
+    assert "P1:" in llm.requests[0].user and "P2:" not in llm.requests[0].user
+    [found] = baselined.scalars(select(NewsItem).where(NewsItem.state == "pending"))
+    assert found.promise_id == target
+
+
+def test_on_demand_search_of_an_unknown_promise_does_nothing(
+    baselined: Session, app_cfg: AppConfig
+) -> None:
+    llm = FakeLLM(default={"results": []})
+    res = run_news_scout(
+        baselined,
+        llm,
+        run_id=new_run(baselined),
+        now=NOW,
+        cfg=app_cfg.tunables.news,
+        sources=app_cfg.news_sources,
+        promise_id=uuid.uuid4(),
+    )
+    assert res.calls == 0 and llm.requests == []

@@ -23,6 +23,8 @@ news:
   lookback_days: 30               # never report news older than this
   min_relevance: 0.75
   max_results_per_promise: 3
+  searches_per_user_per_day: 10   # "Search news now" on a promise page, per person per 24 h (1 Claude call each)
+  search_cooldown_minutes: 60     # a promise can be searched on demand at most once per this many minutes
 
 llm:
   backend: claude_cli             # claude_cli | (later) anthropic_api

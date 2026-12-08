@@ -78,6 +78,9 @@ class NewsConfig(_Strict):
     lookback_days: PositiveInt
     min_relevance: float = Field(ge=0, le=1)
     max_results_per_promise: PositiveInt
+    # On-demand "Search news now" from a promise page (one Claude call each, ≈ $0.1-0.3).
+    searches_per_user_per_day: PositiveInt = 10
+    search_cooldown_minutes: int = Field(default=60, ge=0)  # per promise
 
 
 class LLMModels(_Strict):

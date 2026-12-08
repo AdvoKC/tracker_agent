@@ -125,9 +125,15 @@ def last_tracker_update(content: dict[str, Any]) -> date | None:
 
 
 def select_candidates(
-    session: Session, limit: int, today: date, cfg: NewsConfig, meter_id: uuid.UUID | None = None
+    session: Session,
+    limit: int,
+    today: date,
+    cfg: NewsConfig,
+    meter_id: uuid.UUID | None = None,
+    promise_id: uuid.UUID | None = None,
 ) -> list[Candidate]:
-    """Present promises on active, baselined meters; least-recently-searched first."""
+    """Present promises on active, baselined meters; least-recently-searched first.
+    ``promise_id`` narrows it to one promise (an on-demand search from the dashboard)."""
     rows = session.execute(
         select(PromiseIndex, Meter, NewsSearchState.last_searched_at)
         .join(Meter, Meter.id == PromiseIndex.meter_id)
@@ -137,6 +143,7 @@ def select_candidates(
             Meter.registry_status == "active",
             Meter.baseline_pending.is_(False),
             *([PromiseIndex.meter_id == meter_id] if meter_id else []),
+            *([PromiseIndex.promise_id == promise_id] if promise_id else []),
         )
         .order_by(
             NewsSearchState.last_searched_at.asc().nulls_first(),
@@ -294,12 +301,18 @@ def run_news_scout(
     sources: NewsSourcesConfig,
     max_calls: int | None = None,
     meter_id: uuid.UUID | None = None,
+    promise_id: uuid.UUID | None = None,
 ) -> ScoutResult:
-    """Search news for the next batch of promises. Caller owns the transaction."""
+    """Search news for the next batch of promises (or just ``promise_id``, one call).
+    Caller owns the transaction."""
     result = ScoutResult()
     calls = cfg.max_calls_per_run if max_calls is None else max_calls
+    if promise_id is not None:
+        calls = 1  # on demand: exactly one call, whatever the daily budget says
     today = now.date()
-    candidates = select_candidates(session, calls * cfg.batch_size, today, cfg, meter_id)
+    candidates = select_candidates(
+        session, calls * cfg.batch_size, today, cfg, meter_id, promise_id
+    )
     if not candidates:
         return result
     prompt = load_prompt("news_scout")
